@@ -1,4 +1,4 @@
-﻿"""
+"""
 app.py ??? Akash Setu Flask API backend
 ======================================
 Serves satellite data and SGP4-propagated positions for the 3D visualization.
@@ -21,7 +21,7 @@ Usage:
 """
 
 from __future__ import annotations
-import json, math, os, sys, time
+import dataclasses, json, math, os, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -554,13 +554,20 @@ def screen():
     run = screen_satellites(recs, dt, cfg)
     _last_screening_run = run
 
-    # Serialise dataclasses to dict
+    # Serialise dataclasses to dict with compatibility aliases
     def _serialise_result(r):
         d = dataclasses.asdict(r)
         # Convert nan to None for JSON compatibility
         for k, v in d.items():
             if isinstance(v, float) and (v != v):  # nan check
                 d[k] = None
+        # Provide both canonical and frontend/legacy compatibility aliases
+        d["sat1_id"] = d.get("norad_id_1")
+        d["sat2_id"] = d.get("norad_id_2")
+        d["min_distance_km"] = d.get("miss_distance_km")
+        d["tca_iso"] = d.get("tca_utc")
+        tca_min = d.get("tca_minutes_from_start")
+        d["time_to_tca_hours"] = round(tca_min / 60.0, 3) if tca_min is not None else None
         return d
 
     return jsonify({
@@ -600,13 +607,6 @@ def screen_results():
         }), 404
 
     run = _last_screening_run
-
-    def _serialise_result(r):
-        d = dataclasses.asdict(r)
-        for k, v in d.items():
-            if isinstance(v, float) and (v != v):
-                d[k] = None
-        return d
 
     return jsonify({
         "run_id":                   run.run_id,
@@ -866,8 +866,10 @@ def avoidance_plan():
     recs = [SATELLITES[norad_a], SATELLITES[norad_b]]
 
     try:
-        dv_m_s = float(request.args.get("delta_v_m_s", 0.5))
-        clearance_km = float(request.args.get("target_clearance_km", 15.0))
+        dv_raw = request.args.get("delta_v_m_s") or request.args.get("dv_mag") or request.args.get("dv") or "0.5"
+        clearance_raw = request.args.get("target_clearance_km") or request.args.get("miss_threshold_km") or request.args.get("clearance") or "15.0"
+        dv_m_s = float(dv_raw)
+        clearance_km = float(clearance_raw)
         max_dv = float(request.args.get("max_delta_v_m_s", 5.0))
         min_lead = float(request.args.get("min_lead_time_minutes", 15.0))
         h_min = float(request.args.get("horizon_minutes", 180.0))
@@ -923,8 +925,29 @@ def avoidance_plan():
     alert = p3_run.alerts[0]
     all_recs = list(SATELLITES.values())[:50]
     plan = generate_hybrid_avoidance_plan(alert, recs[0], recs[1], dt, av_cfg, all_recs)
+    plan_dict = serialise_avoidance_plan(plan)
 
-    return jsonify(serialise_avoidance_plan(plan)), 200
+    # Enrich with compatibility aliases
+    plan_dict["target_clearance_km"] = clearance_km
+    plan_dict["miss_threshold_km"] = clearance_km
+    plan_dict["delta_v_m_s"] = dv_m_s
+    plan_dict["dv_mag"] = dv_m_s
+    for c in plan_dict.get("candidates", []):
+        c["target_clearance_km"] = clearance_km
+        c["miss_threshold_km"] = clearance_km
+        c["dv_mag"] = c.get("delta_v_m_s", dv_m_s)
+        c["post_burn_miss_km"] = c.get("after_miss_distance_km")
+        c["delta_miss_km"] = c.get("miss_distance_improvement_km")
+    if plan_dict.get("recommended_candidate"):
+        rc = plan_dict["recommended_candidate"]
+        rc["target_clearance_km"] = clearance_km
+        rc["miss_threshold_km"] = clearance_km
+        rc["dv_mag"] = rc.get("delta_v_m_s", dv_m_s)
+        rc["post_burn_miss_km"] = rc.get("after_miss_distance_km")
+        rc["delta_miss_km"] = rc.get("miss_distance_improvement_km")
+    plan_dict["plan"] = dict(plan_dict)
+
+    return jsonify(plan_dict), 200
 
 
 @app.route("/api/avoidance/evaluate")
@@ -961,8 +984,10 @@ def avoidance_evaluate():
     recs = [SATELLITES[norad_a], SATELLITES[norad_b]]
 
     try:
-        dv_m_s = float(request.args.get("delta_v_m_s", 0.5))
-        clearance_km = float(request.args.get("target_clearance_km", 15.0))
+        dv_raw = request.args.get("delta_v_m_s") or request.args.get("dv_mag") or request.args.get("dv") or "0.5"
+        clearance_raw = request.args.get("target_clearance_km") or request.args.get("miss_threshold_km") or request.args.get("clearance") or "15.0"
+        dv_m_s = float(dv_raw)
+        clearance_km = float(clearance_raw)
         max_dv = float(request.args.get("max_delta_v_m_s", 5.0))
         min_lead = float(request.args.get("min_lead_time_minutes", 15.0))
         h_min = float(request.args.get("horizon_minutes", 180.0))
@@ -1006,7 +1031,7 @@ def avoidance_evaluate():
         alert, recs[0], recs[1], dt, av_cfg, direction, dv_m_s, lead_time
     )
 
-    # Convert candidate to dict
+    # Convert candidate to dict with dual aliases
     cand_dict = {
         "event_id": alert.event_id,
         "primary_norad": norad_a,
@@ -1014,6 +1039,7 @@ def avoidance_evaluate():
         "strategy_name": cand.strategy_name,
         "maneuver_direction": cand.maneuver_direction,
         "delta_v_m_s": cand.delta_v_m_s,
+        "dv_mag": cand.delta_v_m_s,
         "delta_v_vector_rtn_m_s": list(cand.delta_v_vector_rtn_m_s),
         "maneuver_lead_time_minutes": cand.maneuver_lead_time_minutes,
         "maneuver_time_minutes": cand.maneuver_time_minutes,
@@ -1022,9 +1048,13 @@ def avoidance_evaluate():
         "before_tca_minutes": cand.before_tca_minutes,
         "before_tca_utc": cand.before_tca_utc,
         "after_miss_distance_km": cand.after_miss_distance_km,
+        "post_burn_miss_km": cand.after_miss_distance_km,
         "after_tca_minutes": cand.after_tca_minutes,
         "after_tca_utc": cand.after_tca_utc,
         "miss_distance_improvement_km": cand.miss_distance_improvement_km,
+        "delta_miss_km": cand.miss_distance_improvement_km,
+        "target_clearance_km": clearance_km,
+        "miss_threshold_km": clearance_km,
         "tca_delta_seconds": cand.tca_delta_seconds,
         "clears_threshold": cand.clears_threshold,
         "is_feasible": cand.is_feasible,
@@ -1045,7 +1075,7 @@ def avoidance_trajectory():
       norad_id         : integer NORAD catalog ID of the maneuvering satellite (required)
       direction        : string maneuver direction ('prograde_along_track', 'retrograde_along_track',
                          'positive_radial', 'negative_radial', 'positive_cross_track', 'negative_cross_track')
-      delta_v_m_s      : float delta-v in m/s (default 0.5)
+      delta_v_m_s      : float delta-v in m/s (default 0.5; accepts dv_mag as alias)
       lead_time_minutes: float lead time before TCA / from start (default 15.0)
       steps            : integer number of orbit steps (default 120)
     """
@@ -1057,7 +1087,7 @@ def avoidance_trajectory():
         STRATEGY_POS_CROSS_TRACK, STRATEGY_NEG_CROSS_TRACK
     )
 
-    norad_str = request.args.get("norad_id") or request.args.get("norad_a")
+    norad_str = request.args.get("norad_id") or request.args.get("norad_a") or request.args.get("norad")
     if not norad_str:
         return jsonify({"error": "norad_id (or norad_a) required"}), 400
 
@@ -1071,7 +1101,8 @@ def avoidance_trajectory():
 
     s = SATELLITES[nid]
     direction = request.args.get("direction", STRATEGY_PROGRADE_ALONG_TRACK)
-    dv_m_s = float(request.args.get("delta_v_m_s", 0.5))
+    dv_raw = request.args.get("delta_v_m_s") or request.args.get("dv_mag") or request.args.get("dv") or "0.5"
+    dv_m_s = float(dv_raw)
     lead_min = float(request.args.get("lead_time_minutes", 15.0))
     steps = max(30, min(240, int(request.args.get("steps", 120))))
 
@@ -1127,6 +1158,7 @@ def avoidance_trajectory():
         "name": s["name"],
         "direction": normalized_dir,
         "delta_v_m_s": dv_m_s,
+        "dv_mag": dv_m_s,
         "delta_v_vector_rtn_m_s": [round(dvr * 1000.0, 3), round(dvt * 1000.0, 3), round(dvw * 1000.0, 3)],
         "lead_time_minutes": lead_min,
         "orbit_path": orbit_path,
@@ -1197,6 +1229,53 @@ def ml_model_info():
     }), 200
 
 
+def _normalize_cdm_payload(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        return {}
+    raw_features = payload.get("features") if isinstance(payload.get("features"), dict) else (
+        payload.get("cdm") if isinstance(payload.get("cdm"), dict) else payload
+    )
+    if not isinstance(raw_features, dict):
+        return {}
+    cdm = dict(raw_features)
+
+    # Time to TCA mapping (model expects 'time_to_tca' in days)
+    if "time_to_tca" not in cdm:
+        if "time_to_tca_days" in cdm and cdm["time_to_tca_days"] is not None:
+            cdm["time_to_tca"] = float(cdm["time_to_tca_days"])
+        elif "time_to_tca_hours" in cdm and cdm["time_to_tca_hours"] is not None:
+            val = float(cdm["time_to_tca_hours"])
+            cdm["time_to_tca"] = val / 24.0 if val > 14.0 else val
+
+    # Miss distance mapping (model expects 'miss_distance' in meters)
+    if "miss_distance" not in cdm:
+        if "miss_distance_m" in cdm and cdm["miss_distance_m"] is not None:
+            cdm["miss_distance"] = float(cdm["miss_distance_m"])
+        elif "miss_distance_km" in cdm and cdm["miss_distance_km"] is not None:
+            cdm["miss_distance"] = float(cdm["miss_distance_km"]) * 1000.0
+
+    # Relative speed mapping (model expects 'relative_speed' in m/s)
+    if "relative_speed" not in cdm:
+        if "relative_speed_m_s" in cdm and cdm["relative_speed_m_s"] is not None:
+            cdm["relative_speed"] = float(cdm["relative_speed_m_s"])
+        elif "relative_speed_km_s" in cdm and cdm["relative_speed_km_s"] is not None:
+            cdm["relative_speed"] = float(cdm["relative_speed_km_s"]) * 1000.0
+
+    # Object type mapping (model expects 'c_object_type')
+    if "c_object_type" not in cdm:
+        if "secondary_object_type" in cdm and cdm["secondary_object_type"] is not None:
+            cdm["c_object_type"] = str(cdm["secondary_object_type"])
+        elif "object_type" in cdm and cdm["object_type"] is not None:
+            cdm["c_object_type"] = str(cdm["object_type"])
+
+    # Mahalanobis distance mapping (model expects 'mahalanobis_distance')
+    if "mahalanobis_distance" not in cdm:
+        if "mahalanobis" in cdm and cdm["mahalanobis"] is not None:
+            cdm["mahalanobis_distance"] = float(cdm["mahalanobis"])
+
+    return cdm
+
+
 @app.route("/api/v1/ml/predict_risk", methods=["POST"])
 def ml_predict_risk():
     """
@@ -1205,6 +1284,7 @@ def ml_predict_risk():
 
     Payload: JSON dictionary of CDM features (e.g. time_to_tca, miss_distance,
     relative_speed, mahalanobis_distance, c_position_covariance_det, etc.).
+    Supports nested 'features' or 'cdm' and common parameter aliases.
     """
     predictor = _get_ml_predictor()
     if predictor is None:
@@ -1219,12 +1299,16 @@ def ml_predict_risk():
     if not isinstance(payload, dict):
         return jsonify({"error": "JSON payload must be an object/dictionary"}), 400
 
-    cdm_data = payload.get("cdm", payload)
+    cdm_data = _normalize_cdm_payload(payload)
     if not isinstance(cdm_data, dict) or not cdm_data:
         return jsonify({"error": "CDM record cannot be empty"}), 400
 
     try:
         result = predictor.predict_cdm(cdm_data)
+        # Compatibility aliases for frontend and integration tests
+        result["predicted_risk_log10"] = result.get("predicted_log10_risk")
+        result["scientific_disclaimer"] = result.get("scientific_caveat")
+        result["prediction"] = dict(result)
         return jsonify(result), 200
     except Exception as exc:
         return jsonify({"error": f"Prediction failed: {str(exc)}"}), 400
@@ -1250,15 +1334,21 @@ def ml_predict_batch():
     if not isinstance(payload, dict) or "cdms" not in payload:
         return jsonify({"error": "Payload must contain a 'cdms' array of objects"}), 400
 
-    cdms = payload["cdms"]
-    if not isinstance(cdms, list) or len(cdms) == 0:
+    raw_cdms = payload["cdms"]
+    if not isinstance(raw_cdms, list) or len(raw_cdms) == 0:
         return jsonify({"error": "'cdms' must be a non-empty list of CDM objects"}), 400
 
-    if len(cdms) > 1000:
+    if len(raw_cdms) > 1000:
         return jsonify({"error": "Batch size cannot exceed 1000 CDMs"}), 400
+
+    cdms = [_normalize_cdm_payload(c) for c in raw_cdms]
 
     try:
         results = predictor.predict_batch(cdms)
+        for r in results:
+            r["predicted_risk_log10"] = r.get("predicted_log10_risk")
+            r["scientific_disclaimer"] = r.get("scientific_caveat")
+            r["prediction"] = dict(r)
         return jsonify({
             "count": len(results),
             "predictions": results,

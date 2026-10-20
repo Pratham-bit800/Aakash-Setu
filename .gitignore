@@ -1,6 +1,16 @@
 
 /data/raw/esa/Collision Avoidance Challenge - Dataset/
 
+
 # Environment secrets
 .env
 *.env.local
+
+# Python caches and bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+htmlcov/

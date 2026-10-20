@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Akash Setu — 3D Satellite Tracking, Conjunction Screening & Avoidance Dashboard
  * ==============================================================================
  * Integrated 3D Earth, Orbit Trajectories, Conjunction Encounters,
@@ -737,8 +737,12 @@ async function ensureOrbitLoaded(noradId) {
 // ── Grid Refinement Handler ──
 async function runGridRefinement(noradA, noradB) {
     const btn = document.getElementById('btn-grid-refine');
-    const resultEl = document.getElementById('grid-refine-result');
+    const resultEl = document.getElementById(`refine-result-${noradA}-${noradB}`) || document.getElementById('grid-refine-result');
     if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Refining TCA (0.01m)…'; }
+    if (resultEl) {
+        resultEl.style.display = 'grid';
+        resultEl.innerHTML = '<div style="grid-column: span 2; padding:8px; color:var(--text-muted); font-size:11px;">Computing 0.01m nested grid refinement...</div>';
+    }
 
     try {
         const res = await fetch(`${API_BASE}/api/analyse/pair?norad_a=${noradA}&norad_b=${noradB}&threshold_km=50.0&target_resolution_m=0.01`);
@@ -747,7 +751,7 @@ async function runGridRefinement(noradA, noradB) {
         const analysis = (data.grid_analyses || [])[0];
 
         if (!analysis) {
-            resultEl.innerHTML = '<div class="telemetry-item" style="color:var(--warning)">No grid alert produced for this pair.</div>';
+            if (resultEl) resultEl.innerHTML = '<div class="telemetry-item" style="color:var(--warning);grid-column:span 2;">No grid alert produced for this pair.</div>';
             return;
         }
 
@@ -841,7 +845,7 @@ async function planAvoidanceManeuver(customNoradA = null, customNoradB = null) {
     container.innerHTML = '<div style="padding:12px; color:var(--text-muted); font-size:12px;">Computing impulsive Gauss variations and re-propagating SGP4 trajectories...</div>';
 
     try {
-        const url = `/api/avoidance/plan?norad_a=${noradA}&norad_b=${noradB}&miss_threshold_km=${clearance}&dv_mag=${dv}`;
+        const url = `${API_BASE}/api/avoidance/plan?norad_a=${noradA}&norad_b=${noradB}&target_clearance_km=${clearance}&miss_threshold_km=${clearance}&delta_v_m_s=${dv}&dv_mag=${dv}`;
         const res = await fetch(url);
         if (!res.ok) {
             const errData = await res.json().catch(() => ({}));
@@ -947,7 +951,7 @@ async function planAvoidanceManeuver(customNoradA = null, customNoradB = null) {
 
 async function visualizeCandidateTrajectory(noradId, direction, deltaVMs) {
     try {
-        const url = `/api/avoidance/trajectory?norad_id=${noradId}&direction=${direction}&delta_v_m_s=${deltaVMs}&steps=180`;
+        const url = `${API_BASE}/api/avoidance/trajectory?norad_id=${noradId}&direction=${direction}&delta_v_m_s=${deltaVMs}&dv_mag=${deltaVMs}&steps=180`;
         const res = await fetch(url);
         if (!res.ok) {
             const errData = await res.json().catch(() => ({}));
@@ -969,7 +973,7 @@ let mlModelMetadata = null;
 
 async function loadMLModelInfo() {
     try {
-        const res = await fetch('/api/v1/ml/model_info');
+        const res = await fetch(`${API_BASE}/api/v1/ml/model_info`);
         if (res.ok) {
             mlModelMetadata = await res.json();
             console.log('ML Model Metadata loaded:', mlModelMetadata);
@@ -994,12 +998,29 @@ async function runMLPrediction(customPayload = null) {
         const mahalanobis = parseFloat(document.getElementById('ml-mahalanobis')?.value || '1.8');
 
         payload = {
+            time_to_tca: timeToTca,
+            time_to_tca_days: timeToTca,
+            time_to_tca_hours: timeToTca,
+            miss_distance: missDist,
+            miss_distance_m: missDist,
+            relative_speed: relSpeed,
+            relative_speed_m_s: relSpeed,
+            c_object_type: objType,
+            secondary_object_type: objType,
+            mahalanobis_distance: mahalanobis,
+            mahalanobis: mahalanobis,
             features: {
+                time_to_tca: timeToTca,
+                time_to_tca_days: timeToTca,
                 time_to_tca_hours: timeToTca,
+                miss_distance: missDist,
                 miss_distance_m: missDist,
+                relative_speed: relSpeed,
                 relative_speed_m_s: relSpeed,
+                c_object_type: objType,
                 secondary_object_type: objType,
-                mahalanobis_distance: mahalanobis
+                mahalanobis_distance: mahalanobis,
+                mahalanobis: mahalanobis
             }
         };
     }
@@ -1007,7 +1028,7 @@ async function runMLPrediction(customPayload = null) {
     if (btn) { btn.disabled = true; btn.innerHTML = 'Running Model Inference...'; }
 
     try {
-        const res = await fetch('/api/v1/ml/predict_risk', {
+        const res = await fetch(`${API_BASE}/api/v1/ml/predict_risk`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
@@ -1142,27 +1163,37 @@ function showConjunctionDetail(conj) {
     const panel = document.getElementById('detail-panel');
     if (!panel) return;
 
+    const sat1 = conj.norad_id_1 ?? conj.sat1_id ?? 'Unknown';
+    const sat2 = conj.norad_id_2 ?? conj.sat2_id ?? 'Unknown';
+    const name1 = conj.name_1 || `NORAD ${sat1}`;
+    const name2 = conj.name_2 || `NORAD ${sat2}`;
+    const missKm = (typeof (conj.miss_distance_km ?? conj.min_distance_km) === 'number')
+        ? (conj.miss_distance_km ?? conj.min_distance_km)
+        : 0.0;
+    const tcaIso = conj.tca_utc || conj.tca_iso || (conj.tca_minutes_from_start != null ? `T+${conj.tca_minutes_from_start.toFixed(1)}m` : '-');
+    const tcaHrs = conj.time_to_tca_hours ?? ((conj.tca_minutes_from_start != null) ? (conj.tca_minutes_from_start / 60.0) : null);
+
     panel.classList.remove('hidden');
     panel.innerHTML = `
         <div class="detail-header">
             <div>
                 <div class="detail-title">Conjunction Encounter</div>
-                <div class="detail-subtitle">NORAD ${conj.sat1_id} vs NORAD ${conj.sat2_id}</div>
+                <div class="detail-subtitle">${esc(name1)} (NORAD ${sat1}) vs ${esc(name2)} (NORAD ${sat2})</div>
             </div>
             <button class="close-btn" onclick="closeDetailPanel()">&times;</button>
         </div>
         <div class="telemetry-grid">
             <div class="telemetry-item">
                 <div class="telemetry-label">Screening Miss Dist</div>
-                <div class="telemetry-val" style="color:#ff4d6a;">${conj.min_distance_km.toFixed(2)} km</div>
+                <div class="telemetry-val" style="color:#ff4d6a;">${missKm.toFixed(2)} km</div>
             </div>
             <div class="telemetry-item">
                 <div class="telemetry-label">Time to TCA</div>
-                <div class="telemetry-val">${conj.time_to_tca_hours ? conj.time_to_tca_hours.toFixed(2) + ' hrs' : '-'}</div>
+                <div class="telemetry-val">${tcaHrs ? tcaHrs.toFixed(2) + ' hrs' : '-'}</div>
             </div>
             <div class="telemetry-item">
                 <div class="telemetry-label">TCA Epoch</div>
-                <div class="telemetry-val" style="font-size:10px;">${conj.tca_iso || '-'}</div>
+                <div class="telemetry-val" style="font-size:10px;">${tcaIso}</div>
             </div>
             <div class="telemetry-item">
                 <div class="telemetry-label">Status</div>
@@ -1170,17 +1201,21 @@ function showConjunctionDetail(conj) {
             </div>
         </div>
         <div style="display:flex; flex-direction:column; gap:8px; margin-top:14px;">
-            <button class="action-btn btn-primary" style="font-size:11px;" onclick="runGridRefinement('${conj.sat1_id}', '${conj.sat2_id}')">
+            <button class="action-btn btn-primary" style="font-size:11px; background:linear-gradient(135deg, #00f0ff, #7928ca);"
+                    onclick="loadSimulationEncounter('${sat1}', '${sat2}', ${missKm});">
+                🎮 Simulate Collision Avoidance
+            </button>
+            <button class="action-btn btn-secondary" id="btn-grid-refine" style="font-size:11px;" onclick="runGridRefinement('${sat1}', '${sat2}')">
                 Run 0.01m Nested Grid Refinement
             </button>
-            <button class="action-btn btn-secondary" style="font-size:11px;" onclick="switchMode('avoidance'); document.getElementById('avoid-norad-a').value='${conj.sat1_id}'; document.getElementById('avoid-norad-b').value='${conj.sat2_id}'; planAvoidanceManeuver('${conj.sat1_id}', '${conj.sat2_id}');">
+            <button class="action-btn btn-secondary" style="font-size:11px;" onclick="switchMode('avoidance'); document.getElementById('avoid-norad-a').value='${sat1}'; document.getElementById('avoid-norad-b').value='${sat2}'; planAvoidanceManeuver('${sat1}', '${sat2}');">
                 Plan Avoidance Maneuvers
             </button>
-            <button class="action-btn btn-secondary" style="font-size:11px;" onclick="switchMode('ml_risk'); populateMLFromConjunction('${conj.sat1_id}', '${conj.sat2_id}', ${conj.min_distance_km}, ${conj.time_to_tca_hours || 1.5});">
+            <button class="action-btn btn-secondary" style="font-size:11px;" onclick="switchMode('ml_risk'); populateMLFromConjunction('${sat1}', '${sat2}', ${missKm}, ${tcaHrs || 1.5});">
                 Run ML Risk Assessment
             </button>
         </div>
-        <div id="refine-result-${conj.sat1_id}-${conj.sat2_id}" class="telemetry-grid" style="margin-top:12px;"></div>
+        <div id="refine-result-${sat1}-${sat2}" class="telemetry-grid" style="margin-top:12px;"></div>
     `;
 }
 
