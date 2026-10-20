@@ -1590,6 +1590,150 @@ def ai_ask():
         "configured": get_status()["configured"],
     }), 200
 
+
+# ---------------------------------------------------------------------------
+# Interactive Collision Simulation Endpoints
+# ---------------------------------------------------------------------------
+
+@app.route("/api/simulation/scenarios", methods=["GET"])
+def simulation_scenarios():
+    """
+    Returns available synthetic demonstration scenarios and recent screening alerts.
+    """
+    from simulation_engine import SYNTHETIC_SCENARIOS
+    scenarios_list = list(SYNTHETIC_SCENARIOS.values())
+
+    recent_alerts = []
+    global _last_screening_run
+    if _last_screening_run and _last_screening_run.alerts:
+        for a in _last_screening_run.alerts[:10]:
+            recent_alerts.append({
+                "event_id": a.event_id,
+                "norad_a": a.norad_id_1,
+                "name_a": a.name_1,
+                "norad_b": a.norad_id_2,
+                "name_b": a.name_2,
+                "miss_distance_km": a.miss_distance_km,
+                "tca_utc": a.tca_utc,
+                "tca_minutes_from_start": a.tca_minutes_from_start,
+            })
+
+    return jsonify({
+        "synthetic_scenarios": scenarios_list,
+        "recent_alerts": recent_alerts,
+        "count_scenarios": len(scenarios_list),
+        "disclaimer": (
+            "Synthetic demonstration scenarios contain mathematically defined deterministic trajectories "
+            "engineered for algorithm validation and visual testing. Not real-world collision hazards."
+        ),
+    }), 200
+
+
+@app.route("/api/simulation/run", methods=["GET", "POST"])
+def simulation_run():
+    """
+    Executes an orbital collision avoidance simulation with step-by-step telemetry,
+    independent recomputation, clearance checking, and collateral screening.
+
+    Parameters (JSON body or query params):
+      scenario_id         : string (e.g. 'SYNTHETIC_LEO_CROSSING') [Optional if norad_a/b provided]
+      norad_a, norad_b    : integer NORAD IDs [Optional if scenario_id provided]
+      delta_v_m_s         : float (default 0.5 m/s, alias: dv_mag)
+      direction           : string ('prograde', 'retrograde', 'cross_track_north', 'cross_track_south', 'radial_out', 'radial_in')
+      target_clearance_km : float (default 15.0 km, alias: miss_threshold_km)
+      lead_time_minutes   : float (optional)
+      horizon_minutes     : float (default 120.0 min)
+      time_step_seconds   : float (default 20.0 s)
+    """
+    from simulation_engine import (
+        run_collision_avoidance_simulation, get_synthetic_record, SYNTHETIC_SCENARIOS
+    )
+
+    data = request.get_json(silent=True) or {}
+    args = request.args
+
+    # Parameter extraction with fallback between JSON body and query params
+    scenario_id = data.get("scenario_id") or args.get("scenario_id")
+    norad_a_raw = data.get("norad_a") or args.get("norad_a")
+    norad_b_raw = data.get("norad_b") or args.get("norad_b")
+
+    dv_raw = data.get("delta_v_m_s") or data.get("dv_mag") or args.get("delta_v_m_s") or args.get("dv_mag") or 0.5
+    dir_raw = data.get("direction") or args.get("direction") or "prograde"
+    clearance_raw = data.get("target_clearance_km") or data.get("miss_threshold_km") or args.get("target_clearance_km") or args.get("miss_threshold_km") or 15.0
+    lead_raw = data.get("lead_time_minutes") or args.get("lead_time_minutes")
+    horizon_raw = data.get("horizon_minutes") or args.get("horizon_minutes") or 120.0
+    step_raw = data.get("time_step_seconds") or args.get("time_step_seconds") or 20.0
+
+    try:
+        dv_m_s = float(dv_raw)
+        if dv_m_s <= 0.0 or dv_m_s > 100.0:
+            return jsonify({"error": f"delta_v_m_s must be positive and <= 100 m/s, got {dv_m_s}"}), 400
+        target_clearance_km = float(clearance_raw)
+        lead_time = float(lead_raw) if lead_raw is not None else None
+        horizon_minutes = float(horizon_raw)
+        time_step_seconds = float(step_raw)
+    except (TypeError, ValueError) as exc:
+        return jsonify({"error": f"Invalid numeric parameter: {exc}"}), 400
+
+    now_dt = datetime.now(tz=timezone.utc)
+    scenario_meta = None
+
+    if scenario_id:
+        if scenario_id not in SYNTHETIC_SCENARIOS:
+            return jsonify({"error": f"Unknown scenario_id: {scenario_id}. Choose from: {list(SYNTHETIC_SCENARIOS.keys())}"}), 404
+        records = get_synthetic_record(scenario_id, now_dt)
+        if not records:
+            return jsonify({"error": f"Failed to generate synthetic scenario {scenario_id}"}), 500
+        prim_rec, sec_rec = records
+        scenario_meta = {
+            "type": "SYNTHETIC_DEMO",
+            "scenario_id": scenario_id,
+            "title": SYNTHETIC_SCENARIOS[scenario_id]["title"],
+            "is_synthetic": True,
+        }
+    else:
+        if not norad_a_raw or not norad_b_raw:
+            return jsonify({"error": "Either 'scenario_id' or both 'norad_a' and 'norad_b' must be provided."}), 400
+        try:
+            nid_a = int(norad_a_raw)
+            nid_b = int(norad_b_raw)
+        except ValueError:
+            return jsonify({"error": "norad_a and norad_b must be integer NORAD catalog IDs"}), 400
+
+        if nid_a not in SATELLITES or nid_b not in SATELLITES:
+            missing = [n for n in [nid_a, nid_b] if n not in SATELLITES]
+            return jsonify({"error": f"NORAD IDs not found in catalog: {missing}"}), 404
+
+        prim_rec = SATELLITES[nid_a]
+        sec_rec = SATELLITES[nid_b]
+        scenario_meta = {
+            "type": "CATALOG_ENCOUNTER",
+            "is_synthetic": False,
+        }
+
+    # Catalog subset for collateral screening
+    catalog_sample = list(SATELLITES.values())[:40]
+
+    try:
+        sim_result = run_collision_avoidance_simulation(
+            primary_record=prim_rec,
+            secondary_record=sec_rec,
+            start_dt=now_dt,
+            delta_v_m_s=dv_m_s,
+            maneuver_direction=dir_raw,
+            target_clearance_km=target_clearance_km,
+            lead_time_minutes=lead_time,
+            horizon_minutes=horizon_minutes,
+            time_step_seconds=time_step_seconds,
+            catalog_subset=catalog_sample,
+            ml_predictor=_get_ml_predictor(),
+            scenario_info=scenario_meta,
+        )
+        return jsonify(sim_result), 200
+    except Exception as exc:
+        return jsonify({"error": f"Simulation execution failed: {str(exc)}"}), 500
+
+
 # ---------------------------------------------------------------------------
 def main():
     print("=" * 60)
