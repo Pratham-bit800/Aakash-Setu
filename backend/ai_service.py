@@ -1,4 +1,4 @@
-﻿"""
+"""
 ai_service.py -- Akash Setu AI: Groq-powered Conversational Assistant Service
 ==============================================================================
 Encapsulates all Groq SDK communication. Keeps credentials, model names, and
@@ -27,8 +27,10 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 try:
     from dotenv import load_dotenv
-    # override=False: never overwrite vars already in the OS environment.
-    # This means a shell-level GROQ_API_KEY always wins over .env.
+    _this_dir = os.path.dirname(os.path.abspath(__file__))
+    _root_dir = os.path.dirname(_this_dir)
+    load_dotenv(os.path.join(_root_dir, ".env"), override=False)
+    load_dotenv(os.path.join(_this_dir, ".env"), override=False)
     load_dotenv(override=False)
 except ImportError:
     pass  # python-dotenv optional; env vars may already be set

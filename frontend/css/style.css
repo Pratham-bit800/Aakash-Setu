@@ -1,4 +1,4 @@
-﻿/* ═══════════════════════════════════════════════════════════
+/* ═══════════════════════════════════════════════════════════
    Akash Setu — 3D Satellite Visualization Styles
    ═══════════════════════════════════════════════════════════ */
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
@@ -1477,4 +1477,230 @@ body {
 #ai-chat-panel.ai-panel-minimized .ai-input-area,
 #ai-chat-panel.ai-panel-minimized .ai-error-banner {
   display: none;
+}
+
+/* ==========================================================================
+   Interactive Collision Avoidance Simulation Styles
+   ========================================================================== */
+
+.sim-results-container {
+  margin: 10px 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+}
+
+.sim-clearance-banner {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.sim-clearance-banner.cleared {
+  background: rgba(0, 229, 160, 0.15);
+  border: 1px solid #00e5a0;
+  color: #00e5a0;
+  box-shadow: 0 0 16px rgba(0, 229, 160, 0.25);
+}
+
+.sim-clearance-banner.failed {
+  background: rgba(255, 77, 106, 0.15);
+  border: 1px solid #ff4d6a;
+  color: #ff4d6a;
+  box-shadow: 0 0 16px rgba(255, 77, 106, 0.25);
+}
+
+.sim-card-section {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sim-card-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--accent);
+  letter-spacing: 0.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.sim-metric-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.sim-metric-row strong {
+  color: var(--text-primary);
+  font-family: var(--font-mono, monospace);
+}
+
+.sim-disclaimer-box {
+  background: rgba(255, 170, 34, 0.08);
+  border: 1px dashed rgba(255, 170, 34, 0.4);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 10px;
+  line-height: 1.4;
+  color: #ffaa22;
+}
+
+/* Floating 3D Simulation Playback Bar */
+.sim-playback-container {
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 90%;
+  max-width: 780px;
+  background: rgba(8, 12, 24, 0.88);
+  border: 1px solid rgba(0, 240, 255, 0.35);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.6), 0 0 24px rgba(0, 240, 255, 0.15);
+  backdrop-filter: blur(16px);
+  border-radius: 14px;
+  padding: 12px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 1200;
+  animation: slideUpPlayback 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes slideUpPlayback {
+  from { opacity: 0; transform: translate(-50%, 20px); }
+  to   { opacity: 1; transform: translate(-50%, 0); }
+}
+
+.sim-playback-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.sim-control-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 240, 255, 0.4);
+  background: rgba(0, 240, 255, 0.12);
+  color: #00f0ff;
+  font-size: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  flex-shrink: 0;
+}
+
+.sim-control-btn:hover {
+  background: rgba(0, 240, 255, 0.3);
+  box-shadow: 0 0 12px rgba(0, 240, 255, 0.4);
+  transform: scale(1.08);
+}
+
+.sim-scrubber-wrapper {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#sim-scrubber {
+  width: 100%;
+  accent-color: #00f0ff;
+  cursor: pointer;
+  height: 6px;
+}
+
+.sim-time-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono, monospace);
+}
+
+.sim-burn-pill {
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-secondary);
+}
+
+.sim-burn-pill.burn-active {
+  background: rgba(255, 80, 50, 0.25);
+  border: 1px solid #ff5032;
+  color: #ff5032;
+  box-shadow: 0 0 10px rgba(255, 80, 50, 0.5);
+  animation: burnPulse 0.8s infinite alternate;
+}
+
+@keyframes burnPulse {
+  from { opacity: 0.8; transform: scale(0.96); }
+  to   { opacity: 1; transform: scale(1.04); }
+}
+
+.sim-speed-selector {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.sim-speed-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.sim-speed-btn:hover {
+  background: rgba(0, 240, 255, 0.15);
+  color: #00f0ff;
+}
+
+.sim-speed-btn.active {
+  background: #00f0ff;
+  color: #060913;
+  font-weight: 700;
+  border-color: #00f0ff;
+}
+
+.sim-telemetry-strip {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: var(--text-muted);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 6px;
+  font-family: var(--font-mono, monospace);
+}
+
+.sim-strip-item strong {
+  color: var(--text-secondary);
 }

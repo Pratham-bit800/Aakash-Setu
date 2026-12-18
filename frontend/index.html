@@ -53,6 +53,9 @@
         <button class="mode-tab" data-mode="ml_risk" id="tab-ml-risk">
             <span class="tab-icon">🧠</span> ML Risk
         </button>
+        <button class="mode-tab" data-mode="simulation" id="tab-simulation">
+            <span class="tab-icon">💫</span> Simulation
+        </button>
     </nav>
 
     <!-- Stats & Live Telemetry Clock -->
@@ -213,6 +216,74 @@
         </div>
     </div>
 
+    <!-- VIEW 5: Interactive Collision Avoidance Simulation View -->
+    <div class="view-container" id="view-simulation">
+        <div class="section-label">Orbital Collision Avoidance Simulation</div>
+
+        <div class="control-card">
+            <div class="control-row">
+                <label for="sim-scenario-select">Encounter:</label>
+                <select id="sim-scenario-select" class="form-select" style="max-width:180px;">
+                    <option value="SYNTHETIC_LEO_CROSSING">[DEMO] ISS vs Debris Fragment</option>
+                    <option value="SYNTHETIC_NEAR_MISS_POLAR">[DEMO] Polar Weather Sat vs Upper Stage</option>
+                    <option value="SYNTHETIC_HEAD_ON_RETROGRADE">[DEMO] CSS vs High-Inc Debris</option>
+                    <option value="custom">Custom Catalog NORAD Pair</option>
+                </select>
+            </div>
+
+            <div id="sim-custom-norads" style="display:none; flex-direction:column; gap:8px;">
+                <div class="control-row">
+                    <label for="sim-norad-a">Primary NORAD ID:</label>
+                    <input type="number" id="sim-norad-a" value="25544">
+                </div>
+                <div class="control-row">
+                    <label for="sim-norad-b">Secondary NORAD ID:</label>
+                    <input type="number" id="sim-norad-b" value="36086">
+                </div>
+            </div>
+
+            <div class="control-row">
+                <label for="sim-dv">Δv Magnitude (m/s):</label>
+                <input type="number" id="sim-dv" value="0.80" min="0.01" max="50.0" step="0.05">
+            </div>
+
+            <div class="control-row">
+                <label for="sim-direction">Burn Direction:</label>
+                <select id="sim-direction" class="form-select" style="max-width:180px;">
+                    <option value="prograde">Prograde Along-Track (+T)</option>
+                    <option value="retrograde">Retrograde Along-Track (-T)</option>
+                    <option value="cross_track_north">Cross-Track North (+W)</option>
+                    <option value="cross_track_south">Cross-Track South (-W)</option>
+                    <option value="radial_out">Radial Outward (+R)</option>
+                    <option value="radial_in">Radial Inward (-R)</option>
+                </select>
+            </div>
+
+            <div class="control-row">
+                <label for="sim-clearance">Target Clear (km):</label>
+                <input type="number" id="sim-clearance" value="10.0" min="1.0" max="200.0" step="1.0">
+            </div>
+
+            <div class="control-row">
+                <label for="sim-horizon">Horizon (min):</label>
+                <input type="number" id="sim-horizon" value="90.0" min="30.0" max="360.0" step="15.0">
+            </div>
+
+            <div class="control-row">
+                <label for="sim-step">Time Step (s):</label>
+                <input type="number" id="sim-step" value="30.0" min="10.0" max="120.0" step="5.0">
+            </div>
+
+            <button class="action-btn btn-primary" id="btn-run-simulation" style="background:linear-gradient(135deg, #00f0ff, #7928ca); width:100%; margin-top:6px;">
+                💫 Run Orbital Simulation
+            </button>
+        </div>
+
+        <div id="sim-results-card" class="sim-results-container" style="display:none;">
+            <!-- Populated dynamically by JS -->
+        </div>
+    </div>
+
 </aside>
 
 <!-- Right detail panel -->
@@ -231,6 +302,33 @@
     <div class="legend-actions">
         <button class="btn-sm" id="btn-reset-cam">Reset Camera</button>
         <button class="btn-sm" id="btn-clear-scene">Clear Overlay</button>
+    </div>
+</div>
+
+<!-- 3D Simulation Playback Control Bar -->
+<div id="sim-playback-bar" class="sim-playback-container" style="display:none;" role="region" aria-label="Simulation Playback Bar">
+    <div class="sim-playback-controls">
+        <button id="sim-play-pause-btn" class="sim-control-btn" title="Play/Pause" aria-label="Play or Pause">▶</button>
+        <button id="sim-reset-btn" class="sim-control-btn" title="Reset Timeline" aria-label="Reset Timeline">⏮</button>
+        <div class="sim-scrubber-wrapper">
+            <input type="range" id="sim-scrubber" min="0" max="100" value="0" step="0.5" aria-label="Simulation Time Scrubber">
+            <div class="sim-time-row">
+                <span id="sim-time-label">T+00:00 / T+90:00 min</span>
+                <span id="sim-burn-indicator" class="sim-burn-pill">Nominal Coast</span>
+            </div>
+        </div>
+        <div class="sim-speed-selector">
+            <button class="sim-speed-btn active" data-speed="1">1x</button>
+            <button class="sim-speed-btn" data-speed="5">5x</button>
+            <button class="sim-speed-btn" data-speed="15">15x</button>
+            <button class="sim-speed-btn" data-speed="40">40x</button>
+        </div>
+    </div>
+    <div class="sim-telemetry-strip">
+        <span class="sim-strip-item"><strong>Sep (Base):</strong> <span id="sim-strip-sep-base">-- km</span></span>
+        <span class="sim-strip-item"><strong>Sep (Maneuvered):</strong> <span id="sim-strip-sep-man" style="color:#00f0ff;">-- km</span></span>
+        <span class="sim-strip-item"><strong>Clearance Goal:</strong> <span id="sim-strip-goal">-- km</span></span>
+        <span class="sim-strip-item"><strong>TCA Time:</strong> <span id="sim-strip-tca">--</span></span>
     </div>
 </div>
 

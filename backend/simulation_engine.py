@@ -530,6 +530,7 @@ def run_collision_avoidance_simulation(
             "step": f_idx,
             "t_min": round(t_m, 3),
             "timestamp": frame_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:19] + "Z",
+            "utc": frame_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:19] + "Z",
             "prim_base": [round(c, 2) for c in p1_base],
             "prim_man": [round(c, 2) for c in p1_man],
             "sec": [round(c, 2) for c in p2],
@@ -538,6 +539,7 @@ def run_collision_avoidance_simulation(
             "alt_prim_km": round(alt1, 2),
             "alt_sec_km": round(alt2, 2),
             "burn_active": is_burn,
+            "is_burn_active": is_burn,
         })
 
     runtime_s = round(_time_mod.monotonic() - t_sim_start, 3)
@@ -604,6 +606,7 @@ def run_collision_avoidance_simulation(
             "screening_threshold_km": target_clearance_km,
             "screening_horizon_minutes": min(180.0, horizon_minutes),
             "collateral_conjunctions_detected": len(collateral_alerts),
+            "alerts_detected_count": len(collateral_alerts),
             "collateral_alerts": collateral_alerts,
         },
         "telemetry_frames": frames,

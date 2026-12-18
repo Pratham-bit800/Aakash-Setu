@@ -41,6 +41,14 @@ if str(BACKEND_DIR) not in sys.path:
 RAW_DIR      = PROJECT_ROOT / "data" / "raw" / "celestrak"
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv(PROJECT_ROOT / ".env", override=False)
+    load_dotenv(BACKEND_DIR / ".env", override=False)
+    load_dotenv(override=False)
+except ImportError:
+    pass
+
 # ---------------------------------------------------------------------------
 # SGP4 setup
 # ---------------------------------------------------------------------------
@@ -462,6 +470,23 @@ import dataclasses
 _last_screening_run = None
 
 
+def _serialise_result(r):
+    """Serialise ScreeningResult dataclass to dict with compatibility aliases."""
+    d = dataclasses.asdict(r)
+    # Convert nan to None for JSON compatibility
+    for k, v in d.items():
+        if isinstance(v, float) and (v != v):  # nan check
+            d[k] = None
+    # Provide both canonical and frontend/legacy compatibility aliases
+    d["sat1_id"] = d.get("norad_id_1")
+    d["sat2_id"] = d.get("norad_id_2")
+    d["min_distance_km"] = d.get("miss_distance_km")
+    d["tca_iso"] = d.get("tca_utc")
+    tca_min = d.get("tca_minutes_from_start")
+    d["time_to_tca_hours"] = round(tca_min / 60.0, 3) if tca_min is not None else None
+    return d
+
+
 @app.route("/api/screen")
 def screen():
     """
@@ -553,22 +578,6 @@ def screen():
     dt = datetime.now(tz=timezone.utc)
     run = screen_satellites(recs, dt, cfg)
     _last_screening_run = run
-
-    # Serialise dataclasses to dict with compatibility aliases
-    def _serialise_result(r):
-        d = dataclasses.asdict(r)
-        # Convert nan to None for JSON compatibility
-        for k, v in d.items():
-            if isinstance(v, float) and (v != v):  # nan check
-                d[k] = None
-        # Provide both canonical and frontend/legacy compatibility aliases
-        d["sat1_id"] = d.get("norad_id_1")
-        d["sat2_id"] = d.get("norad_id_2")
-        d["min_distance_km"] = d.get("miss_distance_km")
-        d["tca_iso"] = d.get("tca_utc")
-        tca_min = d.get("tca_minutes_from_start")
-        d["time_to_tca_hours"] = round(tca_min / 60.0, 3) if tca_min is not None else None
-        return d
 
     return jsonify({
         "run_id":                   run.run_id,

@@ -24,24 +24,32 @@ const REFRESH_INTERVAL_MS  = 30000;
 const DEFAULT_SAT_LIMIT    = 300;   // batch propagation size
 const ORBIT_DISPLAY_LIMIT  = 300;   // how many active-sat orbits to pre-render
 
-const ORBIT_DIM_COLOR_SAT     = 0x2a5caa;  // normal active-sat orbit
-const ORBIT_DIM_COLOR_STATION = 0x00995a;  // normal station orbit
-const ORBIT_DIM_OPACITY       = 0.30;
-const ORBIT_SEL_COLOR_SAT     = 0x80c0ff;  // selected active-sat orbit
-const ORBIT_SEL_COLOR_STATION = 0x00ffaa;  // selected station orbit
-const ORBIT_SEL_OPACITY       = 0.90;
+const ORBIT_DIM_COLOR_SAT     = 0x3663a8;  // normal active-sat orbit (deep space sapphire)
+const ORBIT_DIM_COLOR_STATION = 0x00b875;  // normal station orbit (station emerald)
+const ORBIT_DIM_OPACITY       = 0.28;
+const ORBIT_SEL_COLOR_SAT     = 0x4db8ff;  // selected active-sat orbit (luminous cyan)
+const ORBIT_SEL_COLOR_STATION = 0x00ffaa;  // selected station orbit (luminous mint)
+const ORBIT_SEL_OPACITY       = 0.95;
 
 // Conjunction & Avoidance Colors
 const CONJUNCTION_COLOR_1     = 0xff3355;  // primary satellite orbit
 const CONJUNCTION_COLOR_2     = 0xffaa22;  // secondary satellite orbit
-const MANEUVER_ORBIT_COLOR    = 0x00ffff;  // post-burn maneuver trajectory (cyan)
+const MANEUVER_ORBIT_COLOR    = 0x00f0ff;  // post-burn maneuver trajectory (cyan)
 
 // ─── State ────────────────────────────────────────────────────────────────────
 let scene, camera, renderer, controls;
 let earthMesh, atmosphereMesh;
-let satPoints          = null;        // Points object for all satellite positions
+let satPoints          = null;        // Compatibility Points object
+let satelliteModels    = new Map();   // norad_id -> THREE.Group (3D spacecraft meshes)
+let satelliteColliders = [];          // raycast targets for clicking satellites
+let satTemplate        = null;        // cached reusable standard satellite template
+let stationTemplate    = null;        // cached reusable space station template
+let solarTexture       = null;        // shared procedural photovoltaic texture
+let goldFoilTexture    = null;        // shared procedural MLI gold foil texture
+let stationPanelTex    = null;        // shared station solar panel texture
+
 let orbitLines         = new Map();   // norad_id -> THREE.Line (persistent)
-let selectedMarker     = null;        // pulsing sphere for the selected satellite
+let selectedMarker     = null;        // aerospace targeting reticle for selected satellite
 let conjunctionLines   = [];          // highlighted conjunction lines
 let conjunctionMarker  = null;        // 3D group for conjunction encounter marker
 let maneuverOrbitLine  = null;        // 3D line for post-burn maneuver trajectory
@@ -56,6 +64,15 @@ let sourceFilter       = 'all';
 let refreshTimer       = null;
 let raycaster          = new THREE.Raycaster();
 let mouse              = new THREE.Vector2();
+
+// Continuous Live Animation State
+let satelliteMetaMap   = new Map();   // norad_id -> metadata object (period_min, etc.)
+let lastFrameTime      = performance.now();
+let currentSimTimeMs   = null;        // continuous live simulation clock in milliseconds
+const _tempSearchPt    = new THREE.Vector3();
+const _satTempTan      = new THREE.Vector3();
+const _satRotMatrix    = new THREE.Matrix4();
+const _satNorthPole    = new THREE.Vector3(0, 1, 0);
 
 // ─── Initialization ───────────────────────────────────────────────────────────
 async function init() {
@@ -72,6 +89,7 @@ async function init() {
         await refreshPositions();
         await refreshOrbitBatch();
         await loadMLModelInfo();
+        await loadSimulationScenarios();
         hideLoading();
         startAutoRefresh();
     } catch (err) {
@@ -334,23 +352,563 @@ function buildControls() {
 function animate() {
     requestAnimationFrame(animate);
     controls.update();
-    if (selectedMarker) {
-        const s = 1 + 0.15 * Math.sin(Date.now() * 0.005);
-        selectedMarker.scale.set(s, s, s);
+
+    const now = performance.now();
+    const deltaSec = Math.min((now - lastFrameTime) / 1000, 0.1);
+    lastFrameTime = now;
+
+    // 1. Live Continuous Satellite Movement
+    updateContinuousSatellitePositions(deltaSec);
+
+    // 2. Advance live simulation clock in top header
+    if (currentSimTimeMs) {
+        currentSimTimeMs += deltaSec * 1000;
+        const simTimeEl = document.getElementById('sim-time');
+        if (simTimeEl) {
+            const d = new Date(currentSimTimeMs);
+            simTimeEl.textContent = d.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+        }
     }
+
+    const time = Date.now();
+
+    // Controlled scale compensation based on camera distance so satellite models
+    // remain crisp, legible, and recognizable at all zoom levels without ballooning.
+    if (camera && satelliteModels && satelliteModels.size > 0) {
+        const camPos = camera.position;
+        satelliteModels.forEach(satGroup => {
+            const dist = camPos.distanceTo(satGroup.position);
+            const isStation = satGroup.userData.isStation;
+            const isSelected = (satGroup.userData.norad_id === selectedNoradId);
+
+            // Moderate increase in default base scale for all satellites:
+            // Stations: 0.018 (up from 0.012), Satellites: 0.014 (up from 0.009) - ~1.5x larger, easy to see against Earth
+            const baseScale = isStation ? 0.018 : 0.014;
+            const distScale = Math.max(0.65, Math.min(2.4, dist * 0.45));
+            const selMultiplier = isSelected ? 1.35 : 1.0;
+
+            // Target multiplier: ~1.75x for the two participants while simulation is actively running
+            const isHighlighted = !!satGroup.userData.isSimHighlighted;
+            const targetSimMultiplier = isHighlighted ? 1.75 : 1.0;
+
+            if (satGroup.userData.currentSimMultiplier === undefined) {
+                satGroup.userData.currentSimMultiplier = targetSimMultiplier;
+            } else {
+                // Smooth transition (lerp) to avoid abrupt size pops
+                satGroup.userData.currentSimMultiplier += (targetSimMultiplier - satGroup.userData.currentSimMultiplier) * 0.12;
+                if (Math.abs(satGroup.userData.currentSimMultiplier - targetSimMultiplier) < 0.002) {
+                    satGroup.userData.currentSimMultiplier = targetSimMultiplier;
+                }
+            }
+
+            const finalScale = baseScale * distScale * selMultiplier * satGroup.userData.currentSimMultiplier;
+            satGroup.scale.set(finalScale, finalScale, finalScale);
+        });
+    }
+
+    // Animate the two collision avoidance simulation circles (billboard orientation, distance scaling, glowing pulse)
+    [simPrimaryCircle, simSecondaryCircle].forEach((circle, idx) => {
+        if (circle && circle.visible) {
+            circle.quaternion.copy(camera.quaternion);
+            const dist = camera.position.distanceTo(circle.position);
+            const s = Math.max(0.038, Math.min(0.095, dist * 0.028));
+            circle.scale.set(s, s, s);
+
+            const pulseRing = circle.getObjectByName('pulseRing');
+            if (pulseRing) {
+                const phase = (idx === 0) ? 0 : Math.PI;
+                const pScale = 1.0 + 0.16 * Math.sin(time * 0.007 + phase);
+                pulseRing.scale.set(pScale, pScale, pScale);
+                pulseRing.material.opacity = 0.45 + 0.3 * Math.sin(time * 0.007 + phase);
+            }
+        }
+    });
+
+    // Selected satellite aerospace targeting reticle animation
+    if (selectedMarker && selectedMarker.visible) {
+        if (selectedNoradId && satelliteModels.has(selectedNoradId)) {
+            selectedMarker.position.copy(satelliteModels.get(selectedNoradId).position);
+        }
+        selectedMarker.quaternion.copy(camera.quaternion);
+        selectedMarker.rotation.z = time * 0.0015;
+        const pulse = 1.0 + 0.08 * Math.sin(time * 0.005);
+        selectedMarker.scale.set(pulse, pulse, pulse);
+    }
+
     renderer.render(scene, camera);
+}
+
+function findClosestUOnCurve(curve, pt) {
+    if (!curve) return 0;
+    const samples = 48;
+    let closestU = 0;
+    let minDistSq = Infinity;
+
+    for (let i = 0; i < samples; i++) {
+        const u = i / samples;
+        curve.getPointAt(u, _tempSearchPt);
+        const dSq = _tempSearchPt.distanceToSquared(pt);
+        if (dSq < minDistSq) {
+            minDistSq = dSq;
+            closestU = u;
+        }
+    }
+
+    const span = 1.0 / samples;
+    const fineSamples = 6;
+    for (let j = -fineSamples; j <= fineSamples; j++) {
+        let u = (closestU + (j / fineSamples) * span + 1.0) % 1.0;
+        curve.getPointAt(u, _tempSearchPt);
+        const dSq = _tempSearchPt.distanceToSquared(pt);
+        if (dSq < minDistSq) {
+            minDistSq = dSq;
+            closestU = u;
+        }
+    }
+
+    return closestU;
+}
+
+function updateContinuousSatellitePositions(deltaSec) {
+    if (!satelliteModels || satelliteModels.size === 0) return;
+
+    satelliteModels.forEach(satGroup => {
+        // Skip satellites actively driven by collision avoidance simulation playback
+        if (satGroup.userData.isSimActive) return;
+
+        const curve = satGroup.userData.orbitCurve;
+        const periodSec = satGroup.userData.orbitPeriodSec || 5568;
+
+        if (curve) {
+            if (satGroup.userData.orbitU === undefined) {
+                satGroup.userData.orbitU = findClosestUOnCurve(curve, satGroup.position);
+            }
+
+            // Smoothly blend pending phase synchronization adjustment from periodic backend updates
+            if (satGroup.userData.pendingUAdjustment) {
+                const adj = satGroup.userData.pendingUAdjustment * Math.min(1.0, deltaSec * 3.0);
+                satGroup.userData.orbitU = (satGroup.userData.orbitU + adj + 1.0) % 1.0;
+                satGroup.userData.pendingUAdjustment -= adj;
+                if (Math.abs(satGroup.userData.pendingUAdjustment) < 0.00001) {
+                    satGroup.userData.pendingUAdjustment = 0;
+                }
+            }
+
+            // Advance orbit parameter u according to physical orbital speed
+            const du = deltaSec / periodSec;
+            satGroup.userData.orbitU = (satGroup.userData.orbitU + du) % 1.0;
+
+            // 1. Continuous Position on Orbit
+            curve.getPointAt(satGroup.userData.orbitU, satGroup.position);
+
+            // 2. Continuous LVLH Flight Orientation (wings normal to orbit, nadir to Earth center)
+            curve.getTangentAt(satGroup.userData.orbitU, _satTempTan);
+            let vel = _satTempTan.normalize();
+            const nadir = satGroup.position.clone().negate().normalize();
+            const cross = new THREE.Vector3().crossVectors(nadir, vel).normalize();
+            vel = new THREE.Vector3().crossVectors(cross, nadir).normalize();
+
+            _satRotMatrix.makeBasis(cross, nadir.clone().negate(), vel);
+            satGroup.quaternion.setFromRotationMatrix(_satRotMatrix);
+
+        } else if (satGroup.userData.velocity) {
+            // Dead-reckoning fallback if orbit curve has not loaded yet
+            satGroup.position.addScaledVector(satGroup.userData.velocity, deltaSec);
+
+            const nadir = satGroup.position.clone().negate().normalize();
+            let vel = satGroup.userData.velocity.clone().normalize();
+            const cross = new THREE.Vector3().crossVectors(nadir, vel).normalize();
+            vel = new THREE.Vector3().crossVectors(cross, nadir).normalize();
+
+            _satRotMatrix.makeBasis(cross, nadir.clone().negate(), vel);
+            satGroup.quaternion.setFromRotationMatrix(_satRotMatrix);
+        }
+    });
 }
 
 function ecefToThree(x, y, z) {
     return new THREE.Vector3(x * SCALE, z * SCALE, y * SCALE);
 }
 
+// ============================================================================
+// REALISTIC 3D SPACECRAFT PROCEDURAL TEXTURES & MODEL TEMPLATES
+// ============================================================================
+
+function createSolarPanelTexture(isStation = false) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+
+    // Deep space navy photovoltaic base
+    ctx.fillStyle = isStation ? '#0c1a2e' : '#0a162b';
+    ctx.fillRect(0, 0, 256, 128);
+
+    const cols = 8;
+    const rows = 4;
+    const padding = 3;
+    const cellW = (256 - padding * (cols + 1)) / cols;
+    const cellH = (128 - padding * (rows + 1)) / rows;
+
+    for (let c = 0; c < cols; c++) {
+        for (let r = 0; r < rows; r++) {
+            const x = padding + c * (cellW + padding);
+            const y = padding + r * (cellH + padding);
+
+            const grad = ctx.createLinearGradient(x, y, x + cellW, y + cellH);
+            if (isStation) {
+                // Station array (subtle gold-amber tone reflection)
+                grad.addColorStop(0, '#102844');
+                grad.addColorStop(0.5, '#1e3c66');
+                grad.addColorStop(1, '#122238');
+            } else {
+                grad.addColorStop(0, '#10274c');
+                grad.addColorStop(0.5, '#19396e');
+                grad.addColorStop(1, '#0e2344');
+            }
+            ctx.fillStyle = grad;
+            ctx.fillRect(x, y, cellW, cellH);
+
+            // Fine silver contact grid lines
+            ctx.strokeStyle = 'rgba(160, 205, 255, 0.28)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(x, y + cellH * 0.33);
+            ctx.lineTo(x + cellW, y + cellH * 0.33);
+            ctx.moveTo(x, y + cellH * 0.67);
+            ctx.lineTo(x + cellW, y + cellH * 0.67);
+            ctx.stroke();
+
+            // Central electrical collector busbar
+            ctx.strokeStyle = 'rgba(230, 242, 255, 0.55)';
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.moveTo(x + cellW * 0.5, y);
+            ctx.lineTo(x + cellW * 0.5, y + cellH);
+            ctx.stroke();
+        }
+    }
+
+    // Outer metallic structural border
+    ctx.strokeStyle = 'rgba(180, 205, 230, 0.7)';
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(1, 1, 254, 126);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    return tex;
+}
+
+function createGoldFoilTexture() {
+    const canvas = document.createElement('canvas');
+    canvas.width = 128;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#c59d35';
+    ctx.fillRect(0, 0, 128, 128);
+
+    // Multi-Layer Insulation (MLI) crinkle pattern
+    for (let i = 0; i < 350; i++) {
+        const x = Math.random() * 128;
+        const y = Math.random() * 128;
+        const w = 2 + Math.random() * 8;
+        const h = 2 + Math.random() * 8;
+        ctx.fillStyle = (Math.random() > 0.5) ? 'rgba(255, 235, 145, 0.25)' : 'rgba(130, 85, 15, 0.22)';
+        ctx.fillRect(x, y, w, h);
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    return tex;
+}
+
+// Shared Materials & Templates
+let satGoldBusMaterial = null;
+let satTitaniumMaterial = null;
+let satSolarMaterial = null;
+let satAntennaMaterial = null;
+let satGoldFeedMaterial = null;
+let stationWhiteMaterial = null;
+let stationTrussMaterial = null;
+let stationSolarMaterial = null;
+let colliderMaterial = null;
+
+function ensureSatelliteTemplates() {
+    if (satTemplate && stationTemplate) return;
+
+    solarTexture = createSolarPanelTexture(false);
+    stationPanelTex = createSolarPanelTexture(true);
+    goldFoilTexture = createGoldFoilTexture();
+
+    satGoldBusMaterial = new THREE.MeshStandardMaterial({
+        color: 0xd4af37,
+        map: goldFoilTexture,
+        roughness: 0.32,
+        metalness: 0.82,
+        bumpMap: goldFoilTexture,
+        bumpScale: 0.04
+    });
+
+    satTitaniumMaterial = new THREE.MeshStandardMaterial({
+        color: 0x7c8a99,
+        roughness: 0.25,
+        metalness: 0.90
+    });
+
+    satSolarMaterial = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: solarTexture,
+        roughness: 0.22,
+        metalness: 0.45
+    });
+
+    satAntennaMaterial = new THREE.MeshStandardMaterial({
+        color: 0xe8edf2,
+        roughness: 0.28,
+        metalness: 0.75
+    });
+
+    satGoldFeedMaterial = new THREE.MeshStandardMaterial({
+        color: 0xf5b700,
+        roughness: 0.20,
+        metalness: 0.88
+    });
+
+    stationWhiteMaterial = new THREE.MeshStandardMaterial({
+        color: 0xe2e8f0,
+        roughness: 0.28,
+        metalness: 0.55
+    });
+
+    stationTrussMaterial = new THREE.MeshStandardMaterial({
+        color: 0x3d4852,
+        roughness: 0.35,
+        metalness: 0.90
+    });
+
+    stationSolarMaterial = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: stationPanelTex,
+        roughness: 0.25,
+        metalness: 0.45
+    });
+
+    colliderMaterial = new THREE.MeshBasicMaterial({ visible: false });
+
+    satTemplate = buildSatelliteTemplate();
+    stationTemplate = buildSpaceStationTemplate();
+}
+
+function buildSatelliteTemplate() {
+    const group = new THREE.Group();
+
+    // 1. Central bus (cuboid chassis with gold MLI thermal foil)
+    const busGeo = new THREE.BoxGeometry(0.8, 1.2, 0.8);
+    const busMesh = new THREE.Mesh(busGeo, satGoldBusMaterial);
+    group.add(busMesh);
+
+    // 2. Upper avionics / payload deck
+    const deckGeo = new THREE.BoxGeometry(0.65, 0.2, 0.65);
+    const deckMesh = new THREE.Mesh(deckGeo, satTitaniumMaterial);
+    deckMesh.position.y = 0.7;
+    group.add(deckMesh);
+
+    // 3. Lower propulsion / apogee engine nozzle
+    const engineGeo = new THREE.ConeGeometry(0.24, 0.35, 12, 1, true);
+    const engineMesh = new THREE.Mesh(engineGeo, satTitaniumMaterial);
+    engineMesh.rotation.x = Math.PI;
+    engineMesh.position.y = -0.75;
+    group.add(engineMesh);
+
+    // 4. Dual symmetrical solar array wings
+    const boomGeo = new THREE.CylinderGeometry(0.04, 0.04, 0.5, 8);
+    const panelGeo = new THREE.BoxGeometry(1.6, 0.85, 0.04);
+    const frameGeo = new THREE.BoxGeometry(1.64, 0.89, 0.038);
+
+    // Port wing (-X)
+    const portBoom = new THREE.Mesh(boomGeo, satTitaniumMaterial);
+    portBoom.rotation.z = Math.PI / 2;
+    portBoom.position.x = -0.65;
+    group.add(portBoom);
+
+    const portPanel = new THREE.Mesh(panelGeo, satSolarMaterial);
+    portPanel.position.x = -1.7;
+    group.add(portPanel);
+
+    const portFrame = new THREE.Mesh(frameGeo, satTitaniumMaterial);
+    portFrame.position.copy(portPanel.position);
+    portFrame.scale.set(1.02, 1.04, 0.8);
+    group.add(portFrame);
+
+    // Starboard wing (+X)
+    const starBoom = new THREE.Mesh(boomGeo, satTitaniumMaterial);
+    starBoom.rotation.z = -Math.PI / 2;
+    starBoom.position.x = 0.65;
+    group.add(starBoom);
+
+    const starPanel = new THREE.Mesh(panelGeo, satSolarMaterial);
+    starPanel.position.x = 1.7;
+    group.add(starPanel);
+
+    const starFrame = new THREE.Mesh(frameGeo, satTitaniumMaterial);
+    starFrame.position.copy(starPanel.position);
+    starFrame.scale.set(1.02, 1.04, 0.8);
+    group.add(starFrame);
+
+    // 5. Communications Dish Antenna (parabolic reflector pointing Nadir in local frame)
+    const dishGeo = new THREE.SphereGeometry(0.38, 16, 8, 0, Math.PI * 2, 0, Math.PI * 0.42);
+    const dishMesh = new THREE.Mesh(dishGeo, satAntennaMaterial);
+    dishMesh.rotation.x = Math.PI / 2;
+    dishMesh.position.set(0, 0, 0.55);
+    group.add(dishMesh);
+
+    const feedGeo = new THREE.ConeGeometry(0.06, 0.22, 8);
+    const feedMesh = new THREE.Mesh(feedGeo, satGoldFeedMaterial);
+    feedMesh.rotation.x = -Math.PI / 2;
+    feedMesh.position.set(0, 0, 0.72);
+    group.add(feedMesh);
+
+    // 6. Omni telemetry antenna mast
+    const mastGeo = new THREE.CylinderGeometry(0.015, 0.015, 0.6, 6);
+    const mastMesh = new THREE.Mesh(mastGeo, satTitaniumMaterial);
+    mastMesh.position.set(0.28, 0.95, -0.2);
+    group.add(mastMesh);
+
+    // 7. Raycast collider sphere
+    const colliderGeo = new THREE.SphereGeometry(1.6, 8, 8);
+    const colliderMesh = new THREE.Mesh(colliderGeo, colliderMaterial);
+    colliderMesh.userData = { isCollider: true };
+    group.add(colliderMesh);
+
+    return group;
+}
+
+function buildSpaceStationTemplate() {
+    const group = new THREE.Group();
+
+    // 1. Central pressurized modules
+    const modCoreGeo = new THREE.CylinderGeometry(0.45, 0.45, 2.4, 16);
+    const modCore = new THREE.Mesh(modCoreGeo, stationWhiteMaterial);
+    modCore.rotation.z = Math.PI / 2;
+    group.add(modCore);
+
+    const modCrossGeo = new THREE.CylinderGeometry(0.42, 0.42, 1.6, 14);
+    const modCross = new THREE.Mesh(modCrossGeo, stationWhiteMaterial);
+    modCross.rotation.x = Math.PI / 2;
+    group.add(modCross);
+
+    // Docking cupolas
+    const nodeGeo = new THREE.SphereGeometry(0.32, 12, 10);
+    const nodeMesh = new THREE.Mesh(nodeGeo, satTitaniumMaterial);
+    group.add(nodeMesh);
+
+    // 2. Integrated Truss Structure (girder along X)
+    const trussGeo = new THREE.BoxGeometry(4.8, 0.16, 0.16);
+    const trussMesh = new THREE.Mesh(trussGeo, stationTrussMaterial);
+    trussMesh.position.y = 0.55;
+    group.add(trussMesh);
+
+    // 3. Four Massive Solar Array Wings (2 port, 2 starboard)
+    const arrayGeo = new THREE.BoxGeometry(1.8, 0.7, 0.03);
+
+    const p1 = new THREE.Mesh(arrayGeo, stationSolarMaterial);
+    p1.position.set(-2.0, 1.25, 0);
+    group.add(p1);
+    const p2 = new THREE.Mesh(arrayGeo, stationSolarMaterial);
+    p2.position.set(-2.0, -0.15, 0);
+    group.add(p2);
+
+    const s1 = new THREE.Mesh(arrayGeo, stationSolarMaterial);
+    s1.position.set(2.0, 1.25, 0);
+    group.add(s1);
+    const s2 = new THREE.Mesh(arrayGeo, stationSolarMaterial);
+    s2.position.set(2.0, -0.15, 0);
+    group.add(s2);
+
+    // 4. Thermal Control Radiator Panels (white perpendicular fins)
+    const radGeo = new THREE.BoxGeometry(0.04, 0.9, 0.7);
+    const radPort = new THREE.Mesh(radGeo, stationWhiteMaterial);
+    radPort.position.set(-0.85, 0.55, 0);
+    group.add(radPort);
+    const radStar = new THREE.Mesh(radGeo, stationWhiteMaterial);
+    radStar.position.set(0.85, 0.55, 0);
+    group.add(radStar);
+
+    // 5. Communications Dish
+    const dishGeo = new THREE.SphereGeometry(0.4, 14, 8, 0, Math.PI * 2, 0, Math.PI * 0.42);
+    const dishMesh = new THREE.Mesh(dishGeo, satAntennaMaterial);
+    dishMesh.rotation.x = Math.PI / 2;
+    dishMesh.position.set(0, -0.65, 0.8);
+    group.add(dishMesh);
+
+    // 6. Raycast collider sphere
+    const colliderGeo = new THREE.SphereGeometry(2.5, 8, 8);
+    const colliderMesh = new THREE.Mesh(colliderGeo, colliderMaterial);
+    colliderMesh.userData = { isCollider: true };
+    group.add(colliderMesh);
+
+    return group;
+}
+
+function createSelectionReticle() {
+    const group = new THREE.Group();
+
+    // 1. Sleek aerospace outer targeting ring (fine golden ring)
+    const ringGeo = new THREE.RingGeometry(0.038, 0.042, 32);
+    const ringMat = new THREE.MeshBasicMaterial({
+        color: 0xffd043,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.85
+    });
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    group.add(ring);
+
+    // 2. Corner bracket reticles (4 tick marks)
+    const tickGeo = new THREE.BufferGeometry();
+    const tickPts = [];
+    const r1 = 0.046, r2 = 0.054;
+    for (let a = 0; a < 4; a++) {
+        const ang = (a * Math.PI) / 2 + Math.PI / 4;
+        const cos = Math.cos(ang), sin = Math.sin(ang);
+        tickPts.push(new THREE.Vector3(cos * r1, sin * r1, 0));
+        tickPts.push(new THREE.Vector3(cos * r2, sin * r2, 0));
+    }
+    tickGeo.setFromPoints(tickPts);
+    const tickMat = new THREE.LineBasicMaterial({
+        color: 0x00f0ff,
+        transparent: true,
+        opacity: 0.9
+    });
+    const ticks = new THREE.LineSegments(tickGeo, tickMat);
+    group.add(ticks);
+
+    // 3. Subtle inner beacon aura
+    const innerGeo = new THREE.SphereGeometry(0.015, 16, 16);
+    const innerMat = new THREE.MeshBasicMaterial({
+        color: 0xffd043,
+        transparent: true,
+        opacity: 0.65,
+        wireframe: true
+    });
+    const inner = new THREE.Mesh(innerGeo, innerMat);
+    group.add(inner);
+
+    group.renderOrder = 20;
+    return group;
+}
+
 // ─── Data Loading ─────────────────────────────────────────────────────────────
 
 // ─── UI Helper Functions ──────────────────────────────────────────────────────
 function updateTimeDisplay(iso) {
+    if (iso) {
+        currentSimTimeMs = new Date(iso.replace(' ', 'T')).getTime();
+    }
     const el = document.getElementById('sim-time');
-    if (el && iso) el.textContent = iso.replace('T', ' ').slice(0, 19) + ' UTC';
+    if (el && currentSimTimeMs) {
+        const d = new Date(currentSimTimeMs);
+        el.textContent = d.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+    }
 }
 
 function updateStats() {
@@ -417,6 +975,8 @@ async function loadSatellites() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     satellites = data.satellites;
+    satelliteMetaMap.clear();
+    satellites.forEach(s => satelliteMetaMap.set(s.norad_id, s));
     updateStats();
     updateSatList();
 }
@@ -444,40 +1004,195 @@ async function refreshOrbitBatch() {
 function upsertOrbitLine(noradId, source, orbitPath, stale) {
     if (!orbitPath || orbitPath.length < 2) return;
     const isStation = source === 'stations';
-    // API may return {x,y,z} objects (orbit_batch/propagate_one) or [x,y,z] arrays (trajectory).
-    // Handle both defensively to prevent NaN geometry corruption.
-    const points = orbitPath.map(p => {
+    
+    // Parse coordinates and convert to Three.js world space
+    const rawPoints = orbitPath.map(p => {
         const x = (p.x !== undefined) ? p.x : p[0];
         const y = (p.y !== undefined) ? p.y : p[1];
         const z = (p.z !== undefined) ? p.z : p[2];
         return ecefToThree(x, y, z);
     }).filter(v => isFinite(v.x) && isFinite(v.y) && isFinite(v.z));
-    if (points.length < 2) return;
-    points.push(points[0].clone());
-    const geo = new THREE.BufferGeometry().setFromPoints(points);
+
+    if (rawPoints.length < 2) return;
+
+    // Smooth curve interpolation via CatmullRomCurve3:
+    // Uses centripetal parameterization to guarantee zero overshoot or wild loops
+    let displayPoints = rawPoints;
+    let curve = null;
+    if (rawPoints.length >= 6) {
+        try {
+            curve = new THREE.CatmullRomCurve3(rawPoints, true, 'centripetal', 0.5);
+            const numSamples = Math.min(360, Math.max(180, rawPoints.length * 3));
+            displayPoints = curve.getPoints(numSamples);
+        } catch (e) {
+            displayPoints = rawPoints;
+            curve = null;
+        }
+    } else {
+        displayPoints.push(displayPoints[0].clone());
+    }
+
+    const geo = new THREE.BufferGeometry().setFromPoints(displayPoints);
 
     if (orbitLines.has(noradId)) {
         const existing = orbitLines.get(noradId);
         existing.geometry.dispose();
         existing.geometry = geo;
-        return;
+        existing.userData.curve = curve;
+    } else {
+        const col = isStation ? ORBIT_DIM_COLOR_STATION : ORBIT_DIM_COLOR_SAT;
+        const opacity = isStation ? 0.38 : ORBIT_DIM_OPACITY;
+        const mat = new THREE.LineBasicMaterial({
+            color: col,
+            transparent: true,
+            opacity: opacity,
+            linewidth: 1
+        });
+        const line = new THREE.Line(geo, mat);
+        line.userData = { noradId, source, stale, originalColor: col, originalOpacity: opacity, curve: curve };
+        line.frustumCulled = false;
+        scene.add(line);
+        orbitLines.set(noradId, line);
     }
 
-    const col = isStation ? ORBIT_DIM_COLOR_STATION : ORBIT_DIM_COLOR_SAT;
-    const mat = new THREE.LineBasicMaterial({
-        color: col,
-        transparent: true,
-        opacity: ORBIT_DIM_OPACITY,
-        linewidth: 1
+    // Attach curve to existing satellite model and initialize continuous parameter u
+    if (satelliteModels.has(noradId) && curve) {
+        const satGroup = satelliteModels.get(noradId);
+        satGroup.userData.orbitCurve = curve;
+        if (satGroup.userData.orbitU === undefined) {
+            satGroup.userData.orbitU = findClosestUOnCurve(curve, satGroup.position);
+        }
+    }
+}
+
+function updateSatelliteModels() {
+    ensureSatelliteTemplates();
+
+    const valid = positions.filter(p => !p.error);
+    const validIds = new Set(valid.map(p => p.norad_id));
+
+    // Remove obsolete models when satellites leave the active set (preserve active simulation satellites)
+    satelliteModels.forEach((model, noradId) => {
+        if (!validIds.has(noradId) && !model.userData.isSimActive) {
+            scene.remove(model);
+            satelliteModels.delete(noradId);
+        }
     });
-    const line = new THREE.Line(geo, mat);
-    line.userData = { noradId, source, stale, originalColor: col, originalOpacity: ORBIT_DIM_OPACITY };
-    line.frustumCulled = false; // prevent culling issues from bounding sphere anomalies
-    scene.add(line);
-    orbitLines.set(noradId, line);
+
+    satelliteColliders = [];
+
+    const rotMatrix = new THREE.Matrix4();
+    const northPole = new THREE.Vector3(0, 1, 0);
+
+    for (let i = 0; i < valid.length; i++) {
+        const p = valid[i];
+        const v = ecefToThree(p.x, p.y, p.z);
+        const isStation = (p.source === 'stations');
+        const isSelected = (p.norad_id === selectedNoradId);
+        const meta = satelliteMetaMap.get(p.norad_id);
+        const periodSec = (meta && meta.period_min > 0) ? (meta.period_min * 60) : 5568;
+
+        let satGroup = satelliteModels.get(p.norad_id);
+        if (!satGroup) {
+            const template = isStation ? stationTemplate : satTemplate;
+            satGroup = template.clone();
+            satGroup.userData = {
+                norad_id: p.norad_id,
+                name: p.name,
+                isStation: isStation,
+                orbitPeriodSec: periodSec,
+            };
+            satGroup.traverse(child => {
+                if (child.userData && child.userData.isCollider) {
+                    child.userData.norad_id = p.norad_id;
+                    satelliteColliders.push(child);
+                }
+            });
+            scene.add(satGroup);
+            satelliteModels.set(p.norad_id, satGroup);
+
+            // Connect existing orbit curve if already loaded
+            if (orbitLines.has(p.norad_id)) {
+                const line = orbitLines.get(p.norad_id);
+                if (line.userData.curve) {
+                    satGroup.userData.orbitCurve = line.userData.curve;
+                    satGroup.userData.orbitU = findClosestUOnCurve(line.userData.curve, v);
+                }
+            }
+
+            // Initial placement and orientation on first spawn
+            satGroup.position.copy(v);
+            const nadir = v.clone().negate().normalize();
+            let vel = new THREE.Vector3().crossVectors(northPole, v).normalize();
+            if (vel.lengthSq() < 0.001) vel.set(0, 0, 1);
+            const cross = new THREE.Vector3().crossVectors(nadir, vel).normalize();
+            vel = new THREE.Vector3().crossVectors(cross, nadir).normalize();
+            rotMatrix.makeBasis(cross, nadir.clone().negate(), vel);
+            satGroup.quaternion.setFromRotationMatrix(rotMatrix);
+        } else {
+            satGroup.traverse(child => {
+                if (child.userData && child.userData.isCollider) {
+                    satelliteColliders.push(child);
+                }
+            });
+            satGroup.userData.orbitPeriodSec = periodSec;
+
+            if (!satGroup.userData.orbitCurve && orbitLines.has(p.norad_id)) {
+                const line = orbitLines.get(p.norad_id);
+                if (line.userData.curve) {
+                    satGroup.userData.orbitCurve = line.userData.curve;
+                    satGroup.userData.orbitU = findClosestUOnCurve(line.userData.curve, satGroup.position);
+                }
+            }
+        }
+
+        // If satellite is actively being driven by collision simulation playback, do not overwrite position
+        if (satGroup.userData.isSimActive) {
+            satGroup.userData.originalSimPos = v.clone();
+            satGroup.visible = false;
+            continue;
+        }
+
+        // Smooth synchronization with live backend data:
+        // Do NOT abruptly jump/snap!
+        if (satGroup.userData.orbitCurve) {
+            const targetU = findClosestUOnCurve(satGroup.userData.orbitCurve, v);
+            if (satGroup.userData.orbitU === undefined) {
+                satGroup.userData.orbitU = targetU;
+                satGroup.userData.orbitCurve.getPointAt(targetU, satGroup.position);
+            } else {
+                let diff = targetU - satGroup.userData.orbitU;
+                if (diff > 0.5) diff -= 1.0;
+                if (diff < -0.5) diff += 1.0;
+                // Store pending adjustment to smoothly blend over animation frames
+                satGroup.userData.pendingUAdjustment = diff;
+            }
+        } else {
+            const dtSec = REFRESH_INTERVAL_MS / 1000;
+            satGroup.userData.velocity = v.clone().sub(satGroup.position).multiplyScalar(1 / dtSec);
+            satGroup.position.lerp(v, 0.15);
+        }
+
+        satGroup.userData.isSelected = isSelected;
+    }
+
+    // Retain collision avoidance simulation circle colliders
+    [simPrimaryCircle, simSecondaryCircle].forEach(circle => {
+        if (circle) {
+            circle.traverse(child => {
+                if (child.userData && child.userData.isCollider) {
+                    satelliteColliders.push(child);
+                }
+            });
+        }
+    });
 }
 
 function buildSatPoints() {
+    // 1. Update full 3D realistic spacecraft models
+    updateSatelliteModels();
+
+    // 2. Maintain lightweight Points object with visible: false for complete backward compatibility
     const valid = positions.filter(p => !p.error);
     const count = valid.length;
     const pos = new Float32Array(count * 3);
@@ -489,14 +1204,6 @@ function buildSatPoints() {
         pos[i*3]   = v.x;
         pos[i*3+1] = v.y;
         pos[i*3+2] = v.z;
-
-        if (p.norad_id === selectedNoradId) {
-            col[i*3] = 1.0; col[i*3+1] = 0.9; col[i*3+2] = 0.2;
-        } else if (p.source === 'stations') {
-            col[i*3] = 0.0; col[i*3+1] = 0.9; col[i*3+2] = 0.6;
-        } else {
-            col[i*3] = 0.35; col[i*3+1] = 0.65; col[i*3+2] = 1.0;
-        }
     }
 
     if (satPoints) {
@@ -507,17 +1214,10 @@ function buildSatPoints() {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-    // Manually set bounding sphere to avoid NaN from outlier high-orbit satellites
-    geo.computeBoundingBox();
-    if (geo.boundingBox && isFinite(geo.boundingBox.min.x)) {
-        geo.computeBoundingSphere();
-    } else {
-        // Fallback: bound sphere large enough for GEO orbit (≈7 units at this scale)
-        geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 15);
-    }
-    const mat = new THREE.PointsMaterial({ size: 4.5, sizeAttenuation: false, vertexColors: true, transparent: true, opacity: 0.9 });
+    geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 15);
+    const mat = new THREE.PointsMaterial({ size: 1, visible: false });
     satPoints = new THREE.Points(geo, mat);
-    satPoints.frustumCulled = false; // avoid culling issues from large bounding sphere
+    satPoints.frustumCulled = false;
     scene.add(satPoints);
 }
 
@@ -529,6 +1229,7 @@ function highlightOrbit(noradId) {
     line.material.color.setHex(isStation ? ORBIT_SEL_COLOR_STATION : ORBIT_SEL_COLOR_SAT);
     line.material.opacity = ORBIT_SEL_OPACITY;
     line.material.linewidth = 2;
+    line.renderOrder = 10;
 }
 
 function resetOrbitHighlights() {
@@ -536,6 +1237,7 @@ function resetOrbitHighlights() {
         line.material.color.setHex(line.userData.originalColor);
         line.material.opacity = line.userData.originalOpacity;
         line.material.linewidth = 1;
+        line.renderOrder = 0;
     });
 }
 
@@ -548,9 +1250,7 @@ async function selectSat(noradId) {
     if (pos && !pos.error) {
         const v = ecefToThree(pos.x, pos.y, pos.z);
         if (!selectedMarker) {
-            const geo = new THREE.SphereGeometry(0.022, 16, 16);
-            const mat = new THREE.MeshBasicMaterial({ color: 0xffd700 });
-            selectedMarker = new THREE.Mesh(geo, mat);
+            selectedMarker = createSelectionReticle();
             scene.add(selectedMarker);
         }
         selectedMarker.position.copy(v);
@@ -806,12 +1506,24 @@ function renderManeuverTrajectory(orbitPathCoords, colorHex = 0x00f0ff) {
     clearManeuverTrajectory();
     if (!orbitPathCoords || orbitPathCoords.length < 2) return;
 
-    const points = [];
+    const rawPoints = [];
     for (const pt of orbitPathCoords) {
-        points.push(ecefToThree(pt[0], pt[1], pt[2]));
+        rawPoints.push(ecefToThree(pt[0], pt[1], pt[2]));
     }
 
-    const geometry = new THREE.BufferGeometry().setFromPoints(points);
+    let displayPoints = rawPoints;
+    if (rawPoints.length >= 6) {
+        try {
+            const curve = new THREE.CatmullRomCurve3(rawPoints, true, 'centripetal', 0.5);
+            displayPoints = curve.getPoints(Math.min(360, Math.max(180, rawPoints.length * 3)));
+        } catch (e) {
+            displayPoints = rawPoints;
+        }
+    } else {
+        displayPoints.push(displayPoints[0].clone());
+    }
+
+    const geometry = new THREE.BufferGeometry().setFromPoints(displayPoints);
     const material = new THREE.LineBasicMaterial({
         color: colorHex,
         linewidth: 2,
@@ -820,13 +1532,15 @@ function renderManeuverTrajectory(orbitPathCoords, colorHex = 0x00f0ff) {
     });
 
     activeManeuverLine = new THREE.LineLoop(geometry, material);
+    activeManeuverLine.renderOrder = 15;
     scene.add(activeManeuverLine);
 
-    if (points.length > 0) {
-        const markerGeo = new THREE.SphereGeometry(0.04, 16, 16);
-        const markerMat = new THREE.MeshBasicMaterial({ color: 0x00ffcc, wireframe: true });
+    if (displayPoints.length > 0) {
+        const markerGeo = new THREE.RingGeometry(0.025, 0.035, 24);
+        const markerMat = new THREE.MeshBasicMaterial({ color: 0x00f0ff, side: THREE.DoubleSide, transparent: true, opacity: 0.9 });
         activeManeuverMarker = new THREE.Mesh(markerGeo, markerMat);
-        activeManeuverMarker.position.copy(points[0]);
+        activeManeuverMarker.position.copy(displayPoints[0]);
+        if (camera) activeManeuverMarker.quaternion.copy(camera.quaternion);
         scene.add(activeManeuverMarker);
     }
 }
@@ -929,6 +1643,10 @@ async function planAvoidanceManeuver(customNoradA = null, customNoradB = null) {
                     <button class="action-btn btn-secondary" style="font-size:11px; padding:5px 8px; margin-top:2px;"
                             onclick="visualizeCandidateTrajectory('${noradA}', '${dir}', ${cand.delta_v_m_s})">
                         ↗ Show Post-Burn 3D Trajectory
+                    </button>
+                    <button class="action-btn btn-secondary" style="font-size:11px; padding:5px 8px; margin-top:4px; background:rgba(0,240,255,0.12); border-color:rgba(0,240,255,0.4); color:#00f0ff;"
+                            onclick="simulateCandidateInSimulationView('${noradA}', '${noradB}', ${cand.delta_v_m_s}, '${dir}', ${thresholdDisplay});">
+                        💫 Simulate Encounter & 3D Playback
                     </button>
                 </div>
             `;
@@ -1151,9 +1869,12 @@ function showSatelliteDetail(sat) {
                 <div class="telemetry-val">${sat.period_min ? sat.period_min.toFixed(1) + ' min' : '92.8 min'}</div>
             </div>
         </div>
-        <div style="margin-top:16px;">
+        <div style="margin-top:16px; display:flex; flex-direction:column; gap:8px;">
             <button class="action-btn btn-secondary" style="width:100%;" onclick="switchMode('avoidance'); document.getElementById('avoid-norad-a').value='${sat.norad_id}';">
                 Plan Avoidance For This Satellite
+            </button>
+            <button class="action-btn btn-primary" style="width:100%; font-size:11px; background:linear-gradient(135deg, #00f0ff, #7928ca);" onclick="loadSimulationEncounter('${sat.norad_id}', '36086', 10.0);">
+                💫 Simulate Collision Avoidance vs Debris
             </button>
         </div>
     `;
@@ -1237,6 +1958,7 @@ function populateMLFromConjunction(sat1, sat2, missKm, tcaHrs) {
 
     runMLPrediction();
 }
+
 // ============================================================================
 // MODE NAVIGATION & UI EVENT LISTENERS
 // ============================================================================
@@ -1255,7 +1977,8 @@ function switchMode(targetMode) {
         'tracker': 'view-tracker',
         'screening': 'view-screening',
         'avoidance': 'view-avoidance',
-        'ml_risk': 'view-ml-risk'
+        'ml_risk': 'view-ml-risk',
+        'simulation': 'view-simulation'
     };
 
     Object.keys(viewMap).forEach(mode => {
@@ -1268,6 +1991,853 @@ function switchMode(targetMode) {
             }
         }
     });
+
+    // Control visibility of simulation playback bar and simulation circles
+    const simPlayback = document.getElementById('sim-playback-bar');
+    if (simPlayback) {
+        if (targetMode === 'simulation' && currentSimData) {
+            simPlayback.style.display = 'flex';
+            if (simPrimaryCircle) simPrimaryCircle.visible = true;
+            if (simSecondaryCircle) simSecondaryCircle.visible = true;
+            if (simPrimaryNorad && satelliteModels.has(simPrimaryNorad)) {
+                satelliteModels.get(simPrimaryNorad).visible = false;
+            }
+            if (simSecondaryNorad && satelliteModels.has(simSecondaryNorad)) {
+                satelliteModels.get(simSecondaryNorad).visible = false;
+            }
+        } else if (targetMode !== 'simulation') {
+            if (isSimPlaying) pauseSimPlayback();
+            simPlayback.style.display = 'none';
+            // When leaving simulation view, keep normal satellites visible and simulation circles hidden
+            if (simPrimaryCircle) simPrimaryCircle.visible = false;
+            if (simSecondaryCircle) simSecondaryCircle.visible = false;
+            if (simPrimaryNorad && satelliteModels.has(simPrimaryNorad)) {
+                satelliteModels.get(simPrimaryNorad).visible = true;
+            }
+            if (simSecondaryNorad && satelliteModels.has(simSecondaryNorad)) {
+                satelliteModels.get(simSecondaryNorad).visible = true;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// INTERACTIVE COLLISION AVOIDANCE SIMULATION & 3D PLAYBACK
+// ============================================================================
+
+let currentSimData = null;
+let simFrames = [];
+let simPlaybackIdx = 0;
+let isSimPlaying = false;
+let simPlaySpeed = 1;
+let simPlayTimer = null;
+
+// 3D Three.js Visual Objects for Simulation
+let simPrimaryBaseLine = null;
+let simPrimaryManLine = null;
+let simSecondaryLine = null;
+let simEncounterVectorLine = null;
+let simPrimaryNorad = null;
+let simSecondaryNorad = null;
+let simPrimaryCircle = null;
+let simSecondaryCircle = null;
+
+function setSimSatellitesHighlighted(highlight) {
+    if (simPrimaryNorad && satelliteModels.has(simPrimaryNorad)) {
+        satelliteModels.get(simPrimaryNorad).userData.isSimHighlighted = !!highlight;
+    }
+    if (simSecondaryNorad && satelliteModels.has(simSecondaryNorad)) {
+        satelliteModels.get(simSecondaryNorad).userData.isSimHighlighted = !!highlight;
+    }
+    if (simPrimaryCircle) {
+        simPrimaryCircle.userData.isHighlighted = !!highlight;
+    }
+    if (simSecondaryCircle) {
+        simSecondaryCircle.userData.isHighlighted = !!highlight;
+    }
+}
+
+function createSimulationCircle(colorHex, labelText, noradId, subText) {
+    const group = new THREE.Group();
+    group.userData = {
+        isSimCircle: true,
+        norad_id: noradId,
+        colorHex: colorHex
+    };
+
+    // 1. Center solid dot (high-contrast core)
+    const coreGeo = new THREE.CircleGeometry(0.35, 32);
+    const coreMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        side: THREE.DoubleSide,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.95
+    });
+    const coreMesh = new THREE.Mesh(coreGeo, coreMat);
+    coreMesh.renderOrder = 998;
+    group.add(coreMesh);
+
+    // 2. Translucent inner circle disc
+    const innerGeo = new THREE.CircleGeometry(0.85, 48);
+    const innerMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: 0.38,
+        side: THREE.DoubleSide,
+        depthTest: false,
+        depthWrite: false
+    });
+    const innerMesh = new THREE.Mesh(innerGeo, innerMat);
+    innerMesh.renderOrder = 997;
+    group.add(innerMesh);
+
+    // 3. Crisp, vibrant main circle ring border
+    const ringGeo = new THREE.RingGeometry(0.82, 1.08, 48);
+    const ringMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.95,
+        depthTest: false
+    });
+    const ringMesh = new THREE.Mesh(ringGeo, ringMat);
+    ringMesh.renderOrder = 999;
+    group.add(ringMesh);
+
+    // 4. Outer pulsing accent ring
+    const pulseGeo = new THREE.RingGeometry(1.25, 1.45, 48);
+    const pulseMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.65,
+        depthTest: false,
+        depthWrite: false
+    });
+    const pulseMesh = new THREE.Mesh(pulseGeo, pulseMat);
+    pulseMesh.name = 'pulseRing';
+    pulseMesh.renderOrder = 996;
+    group.add(pulseMesh);
+
+    // 5. Billboard text badge sprite above the circle
+    try {
+        const badgeCanvas = document.createElement('canvas');
+        badgeCanvas.width = 256;
+        badgeCanvas.height = 72;
+        const ctx = badgeCanvas.getContext('2d');
+        if (ctx) {
+            ctx.fillStyle = 'rgba(6, 12, 24, 0.88)';
+            ctx.strokeStyle = `#${colorHex.toString(16).padStart(6, '0')}`;
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            if (ctx.roundRect) {
+                ctx.roundRect(6, 6, 244, 60, 16);
+            } else {
+                ctx.rect(6, 6, 244, 60);
+            }
+            ctx.fill();
+            ctx.stroke();
+
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'bold 22px "Inter", "Segoe UI", sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(labelText, 128, 25);
+
+            if (subText) {
+                ctx.fillStyle = `#${colorHex.toString(16).padStart(6, '0')}`;
+                ctx.font = 'bold 15px "JetBrains Mono", monospace';
+                ctx.fillText(subText, 128, 48);
+            }
+
+            const badgeTex = new THREE.CanvasTexture(badgeCanvas);
+            badgeTex.minFilter = THREE.LinearFilter;
+            const badgeMat = new THREE.SpriteMaterial({
+                map: badgeTex,
+                transparent: true,
+                depthTest: false
+            });
+            const badgeSprite = new THREE.Sprite(badgeMat);
+            badgeSprite.scale.set(3.6, 1.0, 1.0);
+            badgeSprite.position.set(0, 1.9, 0);
+            badgeSprite.renderOrder = 1000;
+            group.add(badgeSprite);
+        }
+    } catch (e) {
+        console.warn('Simulation circle badge creation error:', e);
+    }
+
+    // 6. Raycast collider for selection
+    const colGeo = new THREE.SphereGeometry(1.6, 8, 8);
+    const colMat = new THREE.MeshBasicMaterial({ visible: false });
+    const collider = new THREE.Mesh(colGeo, colMat);
+    collider.userData = {
+        isCollider: true,
+        isSimCircleCollider: true,
+        norad_id: noradId
+    };
+    group.add(collider);
+    satelliteColliders.push(collider);
+
+    return group;
+}
+
+function removeSimulationCircles() {
+    [simPrimaryCircle, simSecondaryCircle].forEach(circle => {
+        if (!circle) return;
+        scene.remove(circle);
+        circle.traverse(child => {
+            if (child.userData && child.userData.isCollider) {
+                const idx = satelliteColliders.indexOf(child);
+                if (idx !== -1) satelliteColliders.splice(idx, 1);
+            }
+            if (child.geometry) child.geometry.dispose();
+            if (child.material) {
+                if (Array.isArray(child.material)) {
+                    child.material.forEach(m => {
+                        if (m.map) m.map.dispose();
+                        m.dispose();
+                    });
+                } else {
+                    if (child.material.map) child.material.map.dispose();
+                    child.material.dispose();
+                }
+            }
+        });
+    });
+    simPrimaryCircle = null;
+    simSecondaryCircle = null;
+}
+
+async function loadSimulationScenarios() {
+    const select = document.getElementById('sim-scenario-select');
+    if (!select) return;
+
+    try {
+        const res = await fetch(`${API_BASE}/api/simulation/scenarios`);
+        if (!res.ok) return;
+        const data = await res.json();
+        const synthetics = data.synthetic_scenarios || [];
+        const recent = data.recent_alerts || [];
+
+        let html = '';
+        synthetics.forEach(s => {
+            html += `<option value="${s.id}">${s.label || s.title}</option>`;
+        });
+
+        if (recent.length > 0) {
+            html += `<optgroup label="Recent Screening Alerts">`;
+            recent.forEach(a => {
+                html += `<option value="alert_${a.norad_a}_${a.norad_b}">[ALERT] ${a.name_a} vs ${a.name_b} (${a.miss_distance_km.toFixed(1)} km)</option>`;
+            });
+            html += `</optgroup>`;
+        }
+
+        html += `<option value="custom">Custom Catalog NORAD Pair</option>`;
+        select.innerHTML = html;
+    } catch (err) {
+        console.warn('Failed to fetch simulation scenarios:', err);
+    }
+}
+
+function clearSimulationVisuals() {
+    if (isSimPlaying) pauseSimPlayback();
+    setSimSatellitesHighlighted(false);
+
+    // Restore original positions/rotations and restore visibility of normal satellites
+    [simPrimaryNorad, simSecondaryNorad].forEach(noradId => {
+        if (!noradId) return;
+        const model = satelliteModels.get(noradId);
+        if (model) {
+            model.visible = true; // Restore normal satellite visibility
+            model.userData.isSimActive = false;
+            model.userData.isSimHighlighted = false;
+            if (model.userData.isSimCreated) {
+                scene.remove(model);
+                satelliteModels.delete(noradId);
+            } else if (model.userData.originalSimPos) {
+                model.position.copy(model.userData.originalSimPos);
+                if (model.userData.originalSimRot) {
+                    model.quaternion.copy(model.userData.originalSimRot);
+                }
+                delete model.userData.originalSimPos;
+                delete model.userData.originalSimRot;
+            }
+        }
+    });
+
+    removeSimulationCircles();
+
+    simPrimaryNorad = null;
+    simSecondaryNorad = null;
+
+    if (simPrimaryBaseLine) {
+        scene.remove(simPrimaryBaseLine);
+        if (simPrimaryBaseLine.geometry) simPrimaryBaseLine.geometry.dispose();
+        if (simPrimaryBaseLine.material) simPrimaryBaseLine.material.dispose();
+        simPrimaryBaseLine = null;
+    }
+    if (simPrimaryManLine) {
+        scene.remove(simPrimaryManLine);
+        if (simPrimaryManLine.geometry) simPrimaryManLine.geometry.dispose();
+        if (simPrimaryManLine.material) simPrimaryManLine.material.dispose();
+        simPrimaryManLine = null;
+    }
+    if (simSecondaryLine) {
+        scene.remove(simSecondaryLine);
+        if (simSecondaryLine.geometry) simSecondaryLine.geometry.dispose();
+        if (simSecondaryLine.material) simSecondaryLine.material.dispose();
+        simSecondaryLine = null;
+    }
+    if (simEncounterVectorLine) {
+        scene.remove(simEncounterVectorLine);
+        if (simEncounterVectorLine.geometry) simEncounterVectorLine.geometry.dispose();
+        if (simEncounterVectorLine.material) simEncounterVectorLine.material.dispose();
+        simEncounterVectorLine = null;
+    }
+}
+
+function buildSimulationVisuals(simData) {
+    clearSimulationVisuals();
+    clearConjunctionOverlay();
+    clearManeuverTrajectory();
+
+    const frames = simData.telemetry_frames || [];
+    if (!frames.length) return;
+
+    // Identify participants
+    const participants = simData.participants || {};
+    simPrimaryNorad = participants.primary?.norad_id ?? simData.norad_a;
+    simSecondaryNorad = participants.secondary?.norad_id ?? simData.norad_b;
+
+    // Ensure 3D spacecraft models exist for both participants
+    ensureSatelliteTemplates();
+
+    [
+        { norad: simPrimaryNorad, meta: participants.primary, isStation: (simPrimaryNorad === 25544) || (participants.primary?.source === 'stations') },
+        { norad: simSecondaryNorad, meta: participants.secondary, isStation: (simSecondaryNorad === 25544) || (participants.secondary?.source === 'stations') }
+    ].forEach(({ norad, meta, isStation }) => {
+        if (!norad) return;
+        let model = satelliteModels.get(norad);
+        if (!model) {
+            const template = isStation ? stationTemplate : satTemplate;
+            model = template.clone();
+            model.userData = {
+                norad_id: norad,
+                name: meta?.name || `NORAD ${norad}`,
+                isStation: isStation,
+                isSimCreated: true,
+                isSimActive: true
+            };
+            model.traverse(child => {
+                if (child.userData && child.userData.isCollider) {
+                    child.userData.norad_id = norad;
+                    satelliteColliders.push(child);
+                }
+            });
+            scene.add(model);
+            satelliteModels.set(norad, model);
+        } else {
+            if (!model.userData.originalSimPos) {
+                model.userData.originalSimPos = model.position.clone();
+                model.userData.originalSimRot = model.quaternion.clone();
+            }
+            model.userData.isSimActive = true;
+        }
+
+        // HIDE satellite model during simulation — only show the two circles!
+        model.visible = false;
+    });
+
+    const basePts = [];
+    const manPts = [];
+    const secPts = [];
+
+    frames.forEach(f => {
+        basePts.push(ecefToThree(f.prim_base[0], f.prim_base[1], f.prim_base[2]));
+        manPts.push(ecefToThree(f.prim_man[0], f.prim_man[1], f.prim_man[2]));
+        secPts.push(ecefToThree(f.sec[0], f.sec[1], f.sec[2]));
+    });
+
+    // Create the two easily visible simulation circles (Electric Cyan for primary, Warning Amber for secondary)
+    const primName = participants.primary?.name || `NORAD ${simPrimaryNorad}`;
+    const secName = participants.secondary?.name || `NORAD ${simSecondaryNorad}`;
+    simPrimaryCircle = createSimulationCircle(0x00f0ff, 'PRIMARY', simPrimaryNorad, primName.length > 18 ? primName.slice(0, 16) + '..' : primName);
+    simSecondaryCircle = createSimulationCircle(0xffaa22, 'SECONDARY', simSecondaryNorad, secName.length > 18 ? secName.slice(0, 16) + '..' : secName);
+
+    if (manPts.length > 0) simPrimaryCircle.position.copy(manPts[0]);
+    if (secPts.length > 0) simSecondaryCircle.position.copy(secPts[0]);
+
+    scene.add(simPrimaryCircle);
+    scene.add(simSecondaryCircle);
+
+    // 1. Trajectory Curves
+    // Baseline primary trajectory (dim indigo)
+    const baseGeo = new THREE.BufferGeometry().setFromPoints(basePts);
+    const baseMat = new THREE.LineBasicMaterial({
+        color: 0x4a6fa5,
+        transparent: true,
+        opacity: 0.55,
+        linewidth: 1
+    });
+    simPrimaryBaseLine = new THREE.Line(baseGeo, baseMat);
+    scene.add(simPrimaryBaseLine);
+
+    // Maneuvered primary trajectory (electric cyan)
+    const manGeo = new THREE.BufferGeometry().setFromPoints(manPts);
+    const manMat = new THREE.LineBasicMaterial({
+        color: 0x00f0ff,
+        transparent: true,
+        opacity: 0.95,
+        linewidth: 2
+    });
+    simPrimaryManLine = new THREE.Line(manGeo, manMat);
+    scene.add(simPrimaryManLine);
+
+    // Secondary trajectory (amber/warning)
+    const secGeo = new THREE.BufferGeometry().setFromPoints(secPts);
+    const secMat = new THREE.LineBasicMaterial({
+        color: 0xffaa22,
+        transparent: true,
+        opacity: 0.90,
+        linewidth: 2
+    });
+    simSecondaryLine = new THREE.Line(secGeo, secMat);
+    scene.add(simSecondaryLine);
+
+    // 2. Separation / Encounter Vector Line between maneuvering primary and secondary
+    const vecGeo = new THREE.BufferGeometry().setFromPoints([manPts[0], secPts[0]]);
+    const vecMat = new THREE.LineDashedMaterial({
+        color: 0xff3366,
+        dashSize: 0.05,
+        gapSize: 0.03,
+        linewidth: 1
+    });
+    simEncounterVectorLine = new THREE.Line(vecGeo, vecMat);
+    simEncounterVectorLine.computeLineDistances();
+    scene.add(simEncounterVectorLine);
+
+    // Smoothly frame camera on the starting satellites and encounter geometry
+    if (camera && controls && manPts.length > 0) {
+        const p0 = manPts[0];
+        const s0 = (secPts.length > 0) ? secPts[0] : p0;
+        const startMid = p0.clone().add(s0).multiplyScalar(0.5);
+        controls.target.copy(startMid);
+        const viewDir = startMid.clone().normalize();
+        camera.position.copy(startMid).add(viewDir.multiplyScalar(1.5)).add(new THREE.Vector3(0.2, 0.3, 0.3));
+        controls.update();
+    }
+}
+
+function renderSimulationFrame(idx) {
+    if (!simFrames || !simFrames.length) return;
+    idx = Math.max(0, Math.min(idx, simFrames.length - 1));
+    simPlaybackIdx = idx;
+
+    const f = simFrames[idx];
+    const pBase = ecefToThree(f.prim_base[0], f.prim_base[1], f.prim_base[2]);
+    const pMan = ecefToThree(f.prim_man[0], f.prim_man[1], f.prim_man[2]);
+    const pSec = ecefToThree(f.sec[0], f.sec[1], f.sec[2]);
+
+    // 1. Move primary satellite object along post-burn trajectory (keep 3D model hidden during simulation)
+    if (simPrimaryNorad && satelliteModels.has(simPrimaryNorad)) {
+        const primModel = satelliteModels.get(simPrimaryNorad);
+        primModel.position.copy(pMan);
+        primModel.visible = false;
+
+        // Forward velocity tangent from trajectory
+        let vel;
+        if (idx < simFrames.length - 1) {
+            const nextP = ecefToThree(simFrames[idx + 1].prim_man[0], simFrames[idx + 1].prim_man[1], simFrames[idx + 1].prim_man[2]);
+            vel = nextP.clone().sub(pMan).normalize();
+        } else if (idx > 0) {
+            const prevP = ecefToThree(simFrames[idx - 1].prim_man[0], simFrames[idx - 1].prim_man[1], simFrames[idx - 1].prim_man[2]);
+            vel = pMan.clone().sub(prevP).normalize();
+        } else {
+            vel = new THREE.Vector3(0, 1, 0);
+        }
+
+        const nadir = pMan.clone().negate().normalize();
+        const cross = new THREE.Vector3().crossVectors(nadir, vel).normalize();
+        vel = new THREE.Vector3().crossVectors(cross, nadir).normalize();
+        const mat = new THREE.Matrix4().makeBasis(cross, nadir.clone().negate(), vel);
+        primModel.quaternion.setFromRotationMatrix(mat);
+    }
+
+    // 2. Move secondary satellite object along its trajectory (keep 3D model hidden during simulation)
+    if (simSecondaryNorad && satelliteModels.has(simSecondaryNorad)) {
+        const secModel = satelliteModels.get(simSecondaryNorad);
+        secModel.position.copy(pSec);
+        secModel.visible = false;
+
+        let vel;
+        if (idx < simFrames.length - 1) {
+            const nextP = ecefToThree(simFrames[idx + 1].sec[0], simFrames[idx + 1].sec[1], simFrames[idx + 1].sec[2]);
+            vel = nextP.clone().sub(pSec).normalize();
+        } else if (idx > 0) {
+            const prevP = ecefToThree(simFrames[idx - 1].sec[0], simFrames[idx - 1].sec[1], simFrames[idx - 1].sec[2]);
+            vel = pSec.clone().sub(prevP).normalize();
+        } else {
+            vel = new THREE.Vector3(0, 1, 0);
+        }
+
+        const nadir = pSec.clone().negate().normalize();
+        const cross = new THREE.Vector3().crossVectors(nadir, vel).normalize();
+        vel = new THREE.Vector3().crossVectors(cross, nadir).normalize();
+        const mat = new THREE.Matrix4().makeBasis(cross, nadir.clone().negate(), vel);
+        secModel.quaternion.setFromRotationMatrix(mat);
+    }
+
+    // 3. Move the two high-visibility simulation circles in real time
+    if (simPrimaryCircle) {
+        simPrimaryCircle.position.copy(pMan);
+        simPrimaryCircle.visible = true;
+    }
+    if (simSecondaryCircle) {
+        simSecondaryCircle.position.copy(pSec);
+        simSecondaryCircle.visible = true;
+    }
+
+    // 4. Update separation vector dashed line directly between the two circles
+    if (simEncounterVectorLine) {
+        const posAttr = simEncounterVectorLine.geometry.attributes.position;
+        if (posAttr) {
+            posAttr.setXYZ(0, pMan.x, pMan.y, pMan.z);
+            posAttr.setXYZ(1, pSec.x, pSec.y, pSec.z);
+            posAttr.needsUpdate = true;
+            simEncounterVectorLine.computeLineDistances();
+        }
+    }
+
+    // Update Playback UI
+    const scrubber = document.getElementById('sim-scrubber');
+    if (scrubber) {
+        scrubber.value = ((idx / (simFrames.length - 1)) * 100).toFixed(1);
+    }
+
+    const timeLabel = document.getElementById('sim-time-label');
+    const horizon = currentSimData ? currentSimData.metadata.horizon_minutes : 90.0;
+    const utcStr = f.utc || f.timestamp || '';
+    if (timeLabel) {
+        timeLabel.textContent = `T+${f.t_min.toFixed(1)} / T+${horizon.toFixed(0)} min (${utcStr ? utcStr.slice(11, 19) : ''} UTC)`;
+    }
+
+    const burnPill = document.getElementById('sim-burn-indicator');
+    if (burnPill) {
+        if (f.is_burn_active || f.burn_active) {
+            burnPill.className = 'sim-burn-pill burn-active';
+            burnPill.textContent = '🔥 ACTIVE IMPULSE BURN';
+        } else {
+            burnPill.className = 'sim-burn-pill';
+            const burnEpoch = currentSimData?.maneuver_applied?.burn_epoch_minutes ?? 0;
+            burnPill.textContent = (f.t_min < burnEpoch) ? 'Pre-Burn Coast' : 'Post-Burn Trajectory';
+        }
+    }
+
+    const sepBaseEl = document.getElementById('sim-strip-sep-base');
+    if (sepBaseEl) sepBaseEl.textContent = `${f.sep_base_km.toFixed(2)} km`;
+
+    const sepManEl = document.getElementById('sim-strip-sep-man');
+    if (sepManEl) sepManEl.textContent = `${f.sep_man_km.toFixed(2)} km`;
+}
+
+function startSimPlayback() {
+    if (isSimPlaying || !simFrames.length) return;
+    isSimPlaying = true;
+    setSimSatellitesHighlighted(true);
+    const playBtn = document.getElementById('sim-play-pause-btn');
+    if (playBtn) playBtn.textContent = '⏸';
+
+    clearInterval(simPlayTimer);
+    simPlayTimer = setInterval(() => {
+        if (simPlaybackIdx >= simFrames.length - 1) {
+            pauseSimPlayback();
+            return;
+        }
+        simPlaybackIdx = Math.min(simPlaybackIdx + 1, simFrames.length - 1);
+        renderSimulationFrame(simPlaybackIdx);
+    }, Math.max(25, Math.floor(100 / simPlaySpeed)));
+}
+
+function pauseSimPlayback() {
+    isSimPlaying = false;
+    setSimSatellitesHighlighted(false);
+    clearInterval(simPlayTimer);
+    const playBtn = document.getElementById('sim-play-pause-btn');
+    if (playBtn) playBtn.textContent = '▶';
+}
+
+function toggleSimPlayback() {
+    if (isSimPlaying) pauseSimPlayback();
+    else {
+        if (simPlaybackIdx >= simFrames.length - 1) simPlaybackIdx = 0;
+        startSimPlayback();
+    }
+}
+
+function resetSimPlayback() {
+    pauseSimPlayback();
+    setSimSatellitesHighlighted(false);
+    simPlaybackIdx = 0;
+    renderSimulationFrame(0);
+}
+
+function seekSimPlayback(pct) {
+    if (!simFrames.length) return;
+    const idx = Math.round((pct / 100) * (simFrames.length - 1));
+    renderSimulationFrame(idx);
+}
+
+function setSimSpeed(speed) {
+    simPlaySpeed = speed;
+    document.querySelectorAll('.sim-speed-btn').forEach(btn => {
+        btn.classList.toggle('active', parseInt(btn.dataset.speed, 10) === speed);
+    });
+    if (isSimPlaying) {
+        pauseSimPlayback();
+        startSimPlayback();
+    }
+}
+
+function loadSimulationEncounter(sat1, sat2, missKm) {
+    switchMode('simulation');
+    const select = document.getElementById('sim-scenario-select');
+    const customDiv = document.getElementById('sim-custom-norads');
+    const noradAInput = document.getElementById('sim-norad-a');
+    const noradBInput = document.getElementById('sim-norad-b');
+    const clrInput = document.getElementById('sim-clearance');
+
+    if (select) select.value = 'custom';
+    if (customDiv) customDiv.style.display = 'flex';
+    if (noradAInput) noradAInput.value = sat1;
+    if (noradBInput) noradBInput.value = sat2;
+    if (clrInput && typeof missKm === 'number') clrInput.value = Math.max(10.0, Math.round(missKm * 2)).toFixed(1);
+
+    runSimulation();
+}
+
+function simulateCandidateInSimulationView(noradA, noradB, dv, direction, clearance) {
+    switchMode('simulation');
+    const select = document.getElementById('sim-scenario-select');
+    const customDiv = document.getElementById('sim-custom-norads');
+    const noradAInput = document.getElementById('sim-norad-a');
+    const noradBInput = document.getElementById('sim-norad-b');
+    const dvInput = document.getElementById('sim-dv');
+    const dirSelect = document.getElementById('sim-direction');
+    const clrInput = document.getElementById('sim-clearance');
+
+    if (select) select.value = 'custom';
+    if (customDiv) customDiv.style.display = 'flex';
+    if (noradAInput) noradAInput.value = noradA;
+    if (noradBInput) noradBInput.value = noradB;
+    if (dvInput && typeof dv === 'number') dvInput.value = dv.toFixed(2);
+    if (dirSelect && direction) {
+        let d = direction.toLowerCase();
+        if (d.includes('prograde')) d = 'prograde';
+        else if (d.includes('retrograde')) d = 'retrograde';
+        else if (d.includes('north') || d.includes('pos_cross')) d = 'cross_track_north';
+        else if (d.includes('south') || d.includes('neg_cross')) d = 'cross_track_south';
+        else if (d.includes('out') || d.includes('pos_rad')) d = 'radial_out';
+        else if (d.includes('in') || d.includes('neg_rad')) d = 'radial_in';
+        dirSelect.value = d;
+    }
+    if (clrInput && clearance != null) clrInput.value = parseFloat(clearance).toFixed(1);
+
+    runSimulation();
+}
+
+async function runSimulation() {
+    const scenSelect = document.getElementById('sim-scenario-select');
+    const selectedVal = scenSelect ? scenSelect.value : 'SYNTHETIC_LEO_CROSSING';
+    const dv = parseFloat(document.getElementById('sim-dv')?.value || '0.8');
+    const direction = document.getElementById('sim-direction')?.value || 'prograde';
+    const clearance = parseFloat(document.getElementById('sim-clearance')?.value || '10.0');
+    const horizon = parseFloat(document.getElementById('sim-horizon')?.value || '90.0');
+    const step = parseFloat(document.getElementById('sim-step')?.value || '30.0');
+
+    const btn = document.getElementById('btn-run-simulation');
+    const resultsContainer = document.getElementById('sim-results-card');
+
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '⚙️ Propagating SGP4 Trajectories...';
+    }
+
+    if (resultsContainer) {
+        resultsContainer.style.display = 'block';
+        resultsContainer.innerHTML = '<div style="padding:14px; color:var(--text-muted); font-size:12px;">Propagating orbital states, computing Gauss variations, and re-evaluating closest approach...</div>';
+    }
+
+    const payload = {
+        delta_v_m_s: dv,
+        dv_mag: dv,
+        direction: direction,
+        target_clearance_km: clearance,
+        miss_threshold_km: clearance,
+        horizon_minutes: horizon,
+        time_step_seconds: step,
+    };
+
+    if (selectedVal === 'custom') {
+        const noradA = parseInt(document.getElementById('sim-norad-a')?.value || '25544', 10);
+        const noradB = parseInt(document.getElementById('sim-norad-b')?.value || '36086', 10);
+        payload.norad_a = noradA;
+        payload.norad_b = noradB;
+    } else if (selectedVal.startsWith('alert_')) {
+        const parts = selectedVal.split('_');
+        payload.norad_a = parseInt(parts[1], 10);
+        payload.norad_b = parseInt(parts[2], 10);
+    } else {
+        payload.scenario_id = selectedVal;
+    }
+
+    try {
+        const res = await fetch(`${API_BASE}/api/simulation/run`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+
+        if (!res.ok) {
+            const errJson = await res.json().catch(() => ({}));
+            throw new Error(errJson.error || errJson.detail || `HTTP ${res.status}`);
+        }
+
+        const simData = await res.json();
+        currentSimData = simData;
+        simFrames = simData.telemetry_frames || [];
+
+        // Render Results Card
+        const init = simData.initial_encounter;
+        const post = simData.post_maneuver_encounter;
+        const man = simData.maneuver_applied;
+        const collat = simData.collateral_screening;
+        const participants = simData.participants;
+        const cleared = post.target_clearance_achieved;
+        const margin = post.clearance_margin_km;
+
+        let resultsHtml = `
+            <div class="sim-clearance-banner ${cleared ? 'cleared' : 'failed'}">
+                <span>${cleared ? '🎯 TARGET CLEARANCE ACHIEVED' : '⚠️ TARGET CLEARANCE DEFICIT'}</span>
+                <span>Margin: ${margin >= 0 ? '+' : ''}${margin.toFixed(2)} km</span>
+            </div>
+
+            <div class="sim-card-section">
+                <div class="sim-card-title">
+                    <span>Encounter Geometry</span>
+                    <span style="font-size:10px; color:var(--text-muted);">${simData.scenario_info.is_synthetic ? '[SYNTHETIC_DEMO]' : '[CATALOG]'}</span>
+                </div>
+                <div class="sim-metric-row">
+                    <span>Primary Object:</span>
+                    <strong>${esc(participants.primary.name)} (${participants.primary.norad_id})</strong>
+                </div>
+                <div class="sim-metric-row">
+                    <span>Secondary Object:</span>
+                    <strong>${esc(participants.secondary.name)} (${participants.secondary.norad_id})</strong>
+                </div>
+                <div class="sim-metric-row">
+                    <span>Unmaneuvered Miss:</span>
+                    <strong style="color:#ff4d6a;">${init.miss_distance_km.toFixed(3)} km</strong>
+                </div>
+                <div class="sim-metric-row">
+                    <span>Post-Burn Miss:</span>
+                    <strong style="color:#00e5a0;">${post.miss_distance_km.toFixed(3)} km</strong>
+                </div>
+                <div class="sim-metric-row">
+                    <span>Miss Improvement (Δ Miss):</span>
+                    <strong style="color:${post.miss_distance_improvement_km >= 0 ? '#00e5a0' : '#ff4d6a'};">
+                        ${post.miss_distance_improvement_km >= 0 ? '+' : ''}${post.miss_distance_improvement_km.toFixed(3)} km
+                    </strong>
+                </div>
+                <div class="sim-metric-row">
+                    <span>TCA Shift:</span>
+                    <strong>${(post.tca_shift_seconds >= 0 ? '+' : '')}${post.tca_shift_seconds.toFixed(2)} s</strong>
+                </div>
+                <div class="sim-metric-row">
+                    <span>Relative Crossing Speed:</span>
+                    <strong>${init.relative_speed_km_s.toFixed(2)} km/s</strong>
+                </div>
+            </div>
+
+            <div class="sim-card-section">
+                <div class="sim-card-title">Maneuver Execution Specifics</div>
+                <div class="sim-metric-row">
+                    <span>Strategy:</span>
+                    <strong style="text-transform:capitalize;">${man.direction.replace(/_/g, ' ')}</strong>
+                </div>
+                <div class="sim-metric-row">
+                    <span>Burn Epoch:</span>
+                    <strong>T+${man.burn_epoch_minutes.toFixed(1)} min (${man.burn_epoch_utc.slice(11, 19)} UTC)</strong>
+                </div>
+                <div class="sim-metric-row">
+                    <span>Delta-v (RTN m/s):</span>
+                    <strong>[${man.delta_v_rtn_m_s.join(', ')}]</strong>
+                </div>
+                <div class="sim-metric-row">
+                    <span>Semi-Major Axis Change (Δa):</span>
+                    <strong>${man.semi_major_axis_change_m >= 0 ? '+' : ''}${man.semi_major_axis_change_m.toFixed(1)} m</strong>
+                </div>
+                <div class="sim-metric-row">
+                    <span>Orbital Period Change (ΔP):</span>
+                    <strong>${man.orbital_period_change_s >= 0 ? '+' : ''}${man.orbital_period_change_s.toFixed(2)} s</strong>
+                </div>
+            </div>
+
+            <div class="sim-card-section">
+                <div class="sim-card-title">Collateral Conjunction Screening</div>
+                <div class="sim-metric-row">
+                    <span>Catalog Scope Screened:</span>
+                    <strong>${collat.catalog_objects_screened} objects</strong>
+                </div>
+                <div class="sim-metric-row">
+                    <span>Collateral Alerts Detected:</span>
+                    <strong style="color:${((collat.alerts_detected_count ?? collat.collateral_conjunctions_detected ?? 0) === 0) ? '#00e5a0' : '#ffaa22'};">
+                        ${collat.alerts_detected_count ?? collat.collateral_conjunctions_detected ?? 0} alerts
+                    </strong>
+                </div>
+                <div class="sim-metric-row">
+                    <span>Screening Threshold:</span>
+                    <strong>${collat.screening_threshold_km.toFixed(1)} km</strong>
+                </div>
+            </div>
+
+            <div class="sim-disclaimer-box">
+                ${esc(simData.disclaimer || 'Maneuver trajectory computed using SGP4 Brouwer/Lyddane perturbations and Gauss Variational Equations. ML risk score indicates relative geometry risk, not calibrated flight-ready collision probability.')}
+            </div>
+        `;
+        resultsContainer.innerHTML = resultsHtml;
+
+        // Build 3D visuals
+        buildSimulationVisuals(simData);
+
+        // Show playback bar and start
+        const playbackBar = document.getElementById('sim-playback-bar');
+        if (playbackBar) playbackBar.style.display = 'flex';
+
+        const goalEl = document.getElementById('sim-strip-goal');
+        if (goalEl) goalEl.textContent = `${clearance.toFixed(1)} km`;
+
+        const tcaEl = document.getElementById('sim-strip-tca');
+        if (tcaEl) tcaEl.textContent = `T+${init.tca_minutes.toFixed(1)}m`;
+
+        resetSimPlayback();
+        startSimPlayback();
+
+    } catch (err) {
+        if (resultsContainer) {
+            resultsContainer.innerHTML = `
+                <div style="padding:12px; border-radius:6px; background:rgba(255,77,106,0.15); border:1px solid #ff4d6a; color:#ff4d6a; font-size:12px;">
+                    <strong>Simulation Error:</strong> ${esc(err.message)}
+                </div>
+            `;
+        }
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = '💫 Run Orbital Simulation';
+        }
+    }
 }
 
 function setupUIListeners() {
@@ -1329,6 +2899,42 @@ function setupUIListeners() {
         });
     }
 
+    const simRunBtn = document.getElementById('btn-run-simulation');
+    if (simRunBtn) {
+        simRunBtn.addEventListener('click', runSimulation);
+    }
+
+    const simScenarioSelect = document.getElementById('sim-scenario-select');
+    if (simScenarioSelect) {
+        simScenarioSelect.addEventListener('change', (e) => {
+            const customDiv = document.getElementById('sim-custom-norads');
+            if (customDiv) {
+                customDiv.style.display = (e.target.value === 'custom') ? 'flex' : 'none';
+            }
+        });
+    }
+
+    // 3D Simulation Playback Control Listeners
+    const simPlayBtn = document.getElementById('sim-play-pause-btn');
+    if (simPlayBtn) simPlayBtn.addEventListener('click', toggleSimPlayback);
+
+    const simResetBtn = document.getElementById('sim-reset-btn');
+    if (simResetBtn) simResetBtn.addEventListener('click', resetSimPlayback);
+
+    const simScrubber = document.getElementById('sim-scrubber');
+    if (simScrubber) {
+        simScrubber.addEventListener('input', (e) => {
+            seekSimPlayback(parseFloat(e.target.value));
+        });
+    }
+
+    document.querySelectorAll('.sim-speed-btn').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            const spd = parseInt(e.currentTarget.dataset.speed, 10);
+            if (spd) setSimSpeed(spd);
+        });
+    });
+
     const resetCamBtn = document.getElementById('btn-reset-cam');
     if (resetCamBtn) {
         resetCamBtn.addEventListener('click', () => {
@@ -1345,6 +2951,9 @@ function setupUIListeners() {
         clearSceneBtn.addEventListener('click', () => {
             clearConjunctionOverlay();
             clearManeuverTrajectory();
+            clearSimulationVisuals();
+            const playbackBar = document.getElementById('sim-playback-bar');
+            if (playbackBar) playbackBar.style.display = 'none';
             closeDetailPanel();
         });
     }
@@ -1355,21 +2964,36 @@ function setupUIListeners() {
 }
 
 function onCanvasClick(event) {
-    if (!camera || !scene || !satPoints) return;
+    if (!camera || !scene) return;
 
     const rect = renderer.domElement.getBoundingClientRect();
     mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
     mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
     raycaster.setFromCamera(mouse, camera);
-    const intersects = raycaster.intersectObject(satPoints);
 
-    if (intersects.length > 0) {
-        const idx = intersects[0].index;
-        const valid = positions.filter(p => !p.error);
-        const posObj = valid[idx];
-        if (posObj) {
-            selectSat(posObj.norad_id);
+    // 1. Raycast against 3D spacecraft collider meshes
+    if (satelliteColliders && satelliteColliders.length > 0) {
+        const hits = raycaster.intersectObjects(satelliteColliders, false);
+        if (hits.length > 0) {
+            const norad = hits[0].object.userData.norad_id;
+            if (norad) {
+                selectSat(norad);
+                return;
+            }
+        }
+    }
+
+    // 2. Compatibility fallback to point cloud if available
+    if (satPoints) {
+        const intersects = raycaster.intersectObject(satPoints);
+        if (intersects.length > 0) {
+            const idx = intersects[0].index;
+            const valid = positions.filter(p => !p.error);
+            const posObj = valid[idx];
+            if (posObj) {
+                selectSat(posObj.norad_id);
+            }
         }
     }
 }
@@ -1384,6 +3008,14 @@ window.closeDetailPanel = closeDetailPanel;
 window.showConjunctionDetail = showConjunctionDetail;
 window.showSatelliteDetail = showSatelliteDetail;
 window.populateMLFromConjunction = populateMLFromConjunction;
+
+window.runSimulation = runSimulation;
+window.loadSimulationEncounter = loadSimulationEncounter;
+window.simulateCandidateInSimulationView = simulateCandidateInSimulationView;
+window.toggleSimPlayback = toggleSimPlayback;
+window.resetSimPlayback = resetSimPlayback;
+window.seekSimPlayback = seekSimPlayback;
+window.setSimSpeed = setSimSpeed;
 
 window.selectSat = selectSat;
 window.deselectSat = deselectSat;
